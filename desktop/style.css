@@ -935,6 +935,10 @@ mark,
 .panelTools {
   margin: 0 0 10px;
 }
+.panelTools button {
+  width: auto;
+  flex: none;
+}
 .panelTools input {
   flex: 1;
   background: var(--bg);

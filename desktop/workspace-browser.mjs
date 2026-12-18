@@ -57,6 +57,8 @@ try {
         if (path === "/desktop/api") {
           if (!logged) return route.fulfill({ status: 401 });
           const d = req.postDataJSON();
+          if (d.op === "skills" || d.op === "mcp")
+            return route.fulfill({ json: ["sample", "other"] });
           if (d.op === "inspectApp")
             return route.fulfill({
               json: { installable: true, title: "GitHub", author: "Example" },
@@ -199,6 +201,33 @@ try {
         ),
         ["/home/node/test", "two", "high"],
       );
+    }
+    if (!live) {
+      for (const op of ["skills", "mcp"]) {
+        await nav();
+        if (op === "skills") await p.click("#skills");
+        else {
+          await p.click("#profile");
+          await p.click("#settings");
+          await p
+            .locator("#content button")
+            .filter({ hasText: "MCP 服务" })
+            .click();
+        }
+        const filter = p.locator(".panelTools input");
+        await filter.waitFor();
+        assert(
+          await filter.evaluate(
+            (e) => e.offsetWidth > e.parentElement.clientWidth * 0.65,
+          ),
+        );
+        await filter.fill("sample");
+        assert.equal(await p.locator("#content .resourceName").count(), 1);
+        await p.click(".panelTools button");
+        await filter.waitFor();
+        assert.equal(await p.locator("#content .resourceName").count(), 2);
+        await p.click("#close");
+      }
     }
     await nav();
     await p.click("#plugins");
