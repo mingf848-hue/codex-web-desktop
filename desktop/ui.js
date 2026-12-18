@@ -43,7 +43,13 @@ async function api(op, data = {}) {
     headers: { "x-desktop": "1" },
     body: JSON.stringify({ op, ...data }),
     signal: AbortSignal.timeout(
-      op === "send" ? 15000 : op === "updateCLI" ? 230000 : 60000,
+      op === "send"
+        ? 15000
+        : op === "updateCLI"
+          ? 230000
+          : op === "installApp"
+            ? 145000
+            : 60000,
     ),
   });
   if (r.status === 401) {
@@ -1851,7 +1857,7 @@ $("#help").onclick = () => {
     ["登录", "网页密码仅用于访问工作台。通过左下角的切换账号登录 Codex。"],
     [
       "连接应用",
-      "打开插件，搜索应用，点击 ＋ 后在官方页面授权，返回工作台刷新状态。",
+      "打开插件，搜索应用，点击 ＋ 查看提供方并在服务器安装。按提示完成授权后检查连接。",
     ],
     ["退出", "只退出此浏览器的工作台，不会移除服务器上的 Codex 登录。"],
   ])

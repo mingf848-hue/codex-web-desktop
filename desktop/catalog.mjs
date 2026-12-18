@@ -1,3 +1,4 @@
+import { installedIcon } from "./connector.mjs";
 export function threadSummary(thread) {
   return {
     id: thread.id,
@@ -160,6 +161,11 @@ export async function installedPlugins(rpc, cwd) {
           capabilities: info.capabilities || [],
         };
       }),
+  );
+  await Promise.all(
+    plugins.map(async (p) => {
+      p.icon = await installedIcon(p);
+    }),
   );
   return { plugins, partial: !!marketplaceLoadErrors?.length };
 }

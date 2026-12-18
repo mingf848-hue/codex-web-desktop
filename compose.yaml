@@ -10,6 +10,10 @@ services:
       WEB_PASSWORD: "${WEB_PASSWORD:?Set WEB_PASSWORD in .env}"
     volumes:
       - workspace:/home/node
+      - browser-channel:/run/codex-browser
+    depends_on:
+      browser:
+        condition: service_healthy
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -18,5 +22,27 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  browser:
+    build: ./browser
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=384m,mode=1777
+    volumes:
+      - browser-channel:/run/codex-browser
+    shm_size: 256m
+    mem_limit: 1200m
+    cpus: 1.5
+    pids_limit: 320
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/codex-browser/channel"]
+      interval: 10s
+      timeout: 3s
+      retries: 4
 volumes:
+  browser-channel:
   workspace:

@@ -94,3 +94,4 @@ export async function routeAccess(req, res) {
   cookie(id, ttl / 1000);
   return reply(200, true);
 }
+export const browserCommand = null;

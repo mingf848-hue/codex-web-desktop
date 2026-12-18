@@ -4,7 +4,7 @@
   "description": "",
   "main": "server.mjs",
   "scripts": {
-    "test": "node --check server.mjs && node --check ui.js && node --check finder.js && node --check accounts.js && node --check market.js && node --test marketplace.test.mjs accounts.test.mjs delivery.test.mjs catalog.test.mjs quota.test.mjs uploads.test.mjs",
+    "test": "node --check server.mjs && node --check ui.js && node --check finder.js && node --check accounts.js && node --check market.js && node --test browser-session.test.mjs connector.test.mjs marketplace.test.mjs accounts.test.mjs delivery.test.mjs catalog.test.mjs quota.test.mjs uploads.test.mjs",
     "start": "node server.mjs"
   },
   "keywords": [],
@@ -12,6 +12,7 @@
   "license": "ISC",
   "dependencies": {
     "@highlightjs/cdn-assets": "^11.12.0",
+    "@novnc/novnc": "1.7.0",
     "dompurify": "^3.5.1",
     "marked": "^18.4.1",
     "playwright-core": "^1.66.0",

@@ -125,7 +125,7 @@ export function marketplace(rpc) {
     );
     const page = items.slice(offset, offset + 50);
     return {
-      rows: page.map((a) => ({
+      rows: page.map(({ icon, link, ...a }) => ({
         ...a,
         section:
           term || connected || available
@@ -141,5 +141,9 @@ export function marketplace(rpc) {
       total: items.length,
     };
   }
-  return { read, clear };
+  return {
+    read,
+    clear,
+    find: (id) => current?.rows.find((row) => row.id === id),
+  };
 }

@@ -57,6 +57,16 @@ try {
         if (path === "/desktop/api") {
           if (!logged) return route.fulfill({ status: 401 });
           const d = req.postDataJSON();
+          if (d.op === "inspectApp")
+            return route.fulfill({
+              json: { installable: true, title: "GitHub", author: "Example" },
+            });
+          if (d.op === "installApp")
+            return route.fulfill({
+              json: { installed: true, connected: false },
+            });
+          if (d.op === "checkApp")
+            return route.fulfill({ json: { connected: true } });
           const models = ["one", "two"].map((model) => ({
             model,
             displayName: model,
@@ -76,7 +86,7 @@ try {
                   )
                   .map((a) => ({
                     ...a,
-                    link: "https://chatgpt.com/apps/" + a.name,
+                    id: "connector_" + a.name.replaceAll(" ", ""),
                     section: "热门",
                   }))
               : [];
@@ -193,7 +203,7 @@ try {
     await nav();
     await p.click("#plugins");
     await p.waitForSelector(
-      '.marketRow a[aria-label="连接 GitHub"],.marketRow a[aria-label="管理 GitHub"]',
+      '.marketRow button[aria-label="连接 GitHub"],.marketRow button[aria-label="管理 GitHub"]',
       { timeout: 60000 },
     );
     if (process.env.PREVIEW && !live)
@@ -207,20 +217,26 @@ try {
         !document.querySelector('[aria-label="管理 Gmail"]') &&
         document.querySelector(".marketRow"),
     );
-    const link = p.locator('.marketRow a[aria-label$=" GitHub"]').first();
-    assert.match(
-      await link.getAttribute("href"),
-      /^https:\/\/chatgpt\.com\/apps\/github/i,
-    );
-    assert.equal(await link.getAttribute("target"), "_blank");
-    await p
-      .context()
-      .route("https://chatgpt.com/apps/**", (route) =>
-        route.fulfill({ body: "Authorization handoff" }),
-      );
-    const [popup] = await Promise.all([p.waitForEvent("popup"), link.click()]);
-    assert.match(popup.url(), /^https:\/\/chatgpt\.com\/apps\/github/i);
-    await popup.close();
+    const button = p
+      .locator('.marketRow button[aria-label$=" GitHub"]')
+      .first();
+    const before = p.url();
+    await button.click();
+    await p.waitForSelector(".connectionDialog .connectorActions button", {
+      timeout: 45000,
+    });
+    assert.equal(p.url(), before);
+    if (!live) {
+      await p
+        .getByRole("button", { name: "安装到服务器", exact: true })
+        .click();
+      await p
+        .getByRole("button", { name: "在服务器授权", exact: true })
+        .waitFor();
+      await p.getByRole("button", { name: "检查连接", exact: true }).click();
+      await p.getByText("已连接，服务器已确认工具可用。").waitFor();
+    }
+    await p.click('[aria-label="关闭连接窗口"]');
     await p.click("#close");
     await menu();
     await p.click("#signout");

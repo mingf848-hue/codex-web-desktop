@@ -18,8 +18,17 @@ docker compose ps
 1. 从服务器上的 `.env` 私下读取网页密码并妥善保存。仅首次部署时生成，更新时保留原文件。
 2. 在本机部署时，打开 [本地工作台](http://localhost:17684/)。远程服务器默认只绑定回环地址，可在自己的电脑运行 `ssh -N -L 17684:127.0.0.1:17684 user@server` 后打开同一链接。
 3. 输入网页密码。全新工作区会提示登录 Codex。点击「登录其他账号」，前往 OpenAI 授权页完成设备验证。按账号和组织要求启用设备登录。请勿将一次性验证码交给他人。
-4. 登录后，左下角头像菜单可切换账号、修改外观、设置新对话默认值和退出网页。选择「插件」搜索应用，点击「＋」前往官方连接页面。请在浏览器中使用与工作台一致的 ChatGPT 账号，授权后返回刷新。可用应用、授权和实际工具访问取决于账号及组织设置。
+4. 登录后，左下角头像菜单可切换账号、修改外观、设置新对话默认值和退出网页。插件安装和授权见下方步骤。
 5. 项目放在容器内 `/home/node` 的一级子目录。可用 `docker compose exec web git clone https://github.com/owner/repo.git /home/node/repo` 克隆自己的项目，刷新后在设置中选择。使用 `docker compose exec web sh` 可查看容器工作区。
+
+## 通过服务器连接插件
+
+1. 打开「插件」，搜索应用，点「＋」。工作台会从 Codex 官方目录核对应用 ID、安装状态和提供方。支持直接安装时，点击「安装到服务器」。只有点了确认才会安装。已安装的插件可在「已安装」查看。
+2. 若应用要求账号授权，点「在服务器授权」。工作台会在服务器端启动一个临时 Firefox 窗口，客户端通过同源 WebSocket 操作。无需另备云桌面，无需将 Docker 套接字交给工作台，也无需向外开放 VNC 端口。
+3. 确认地址栏里的官方域名，使用与当前 Codex 对应的 ChatGPT 账号登录并审批。请仅在自己信任的服务器上使用此功能，服务器管理员有能力访问浏览器活动。第三方服务可能限制数据中心网络或远程浏览器登录，组织策略也可能要求管理员审批。
+4. 点击「关闭并检查连接」。工作台向 Codex 查询实际可调用状态。安装包存在不代表已授权。若授权同步需要时间，可稍后点「检查连接」。要求额外审批、带有额外执行钩子或无法准确匹配的应用不会静默安装。
+
+Compose 包含 web 和 browser 两个服务。browser 空闲时仅运行轻量监听程序。Firefox 在请求时启动，同时限一个会话，最长 10 分钟。浏览器使用临时目录，与项目和账号卷隔离。正常关闭、断线或超时后清除临时配置。浏览器容器的内存上限为 1200 MB，首次构建会下载 Firefox 与字库。
 
 ## 配置与数据
 
@@ -29,7 +38,7 @@ docker compose ps
 | WEB_PORT | 宿主机端口，默认 17684。调整后一起更新 WEB_ORIGIN |
 | WEB_ORIGIN | 浏览器访问的完整源，默认 http://localhost:17684。不要加路径或结尾斜杠 |
 
-如使用自己的域名，在 `.env` 增加 `WEB_ORIGIN=https://codex.example.org`，执行 `docker compose up -d`。将整个域名通过 HTTPS 反向代理到 `127.0.0.1:17684`，保留 Origin 请求头，关闭流式响应缓冲。可用以下 Caddy 配置替换示例域名。
+如使用自己的域名，在 `.env` 增加 `WEB_ORIGIN=https://codex.example.org`，执行 `docker compose up -d`。将整个域名通过 HTTPS 反向代理到 `127.0.0.1:17684`，保留 Origin 请求头，关闭流式响应缓冲，允许 /desktop/browser 的 WebSocket 升级并保留 Sec-WebSocket-Protocol 请求头。可用以下 Caddy 配置替换示例域名。
 
 ```caddyfile
 codex.example.org {
@@ -68,4 +77,4 @@ node queue-test.mjs
 
 ## 许可
 
-项目采用 [ISC 许可](LICENSE)。图标相关许可见 [LobeHub](desktop/lobehub-LICENSE) 和 [Lucide](desktop/lucide-LICENSE)。第三方软件和服务适用各自的许可及条款。项目不附带 OpenAI 服务额度。
+项目采用 [ISC 许可](LICENSE)。图标相关许可见 [LobeHub](desktop/lobehub-LICENSE) 和 [Lucide](desktop/lucide-LICENSE)。远程画面使用 [noVNC](https://github.com/novnc/noVNC)（MPL 2.0），浏览器镜像使用 Firefox ESR 和 TigerVNC。第三方软件和服务适用各自的许可及条款。项目不附带 OpenAI 服务额度。

@@ -1552,3 +1552,131 @@ body .user,
 #content p {
   overflow-wrap: anywhere;
 }
+.marketRow .connectApp {
+  display: inline-flex;
+  justify-content: center;
+  width: 38px;
+  text-align: center;
+  overflow: visible;
+}
+.pluginEntry summary {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  gap: 3px 12px;
+  align-items: center;
+}
+.pluginEntry summary .appLogo {
+  grid-row: 1 / span 2;
+}
+.pluginEntry summary div {
+  grid-column: 2 / -1;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pluginEntry summary small {
+  margin: 0;
+}
+.pluginEntry[open] summary div {
+  white-space: normal;
+}
+.appLogo svg {
+  width: 23px;
+  height: 23px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.appLogo[data-tint="0"] {
+  color: #2476c6;
+  background: #e6f3ff;
+}
+.appLogo[data-tint="1"] {
+  color: #8449c9;
+  background: #f2eaff;
+}
+.appLogo[data-tint="2"] {
+  color: #057e70;
+  background: #ddf5ef;
+}
+.appLogo[data-tint="3"] {
+  color: #b56521;
+  background: #fff0df;
+}
+.appLogo[data-tint]:has(img) {
+  background: #fff;
+}
+.connectionDialog {
+  width: min(386px, 94vw);
+  padding: 18px 20px;
+  overflow-wrap: anywhere;
+}
+.connectionDialog header {
+  gap: 10px;
+}
+.connectionDialog strong {
+  font-size: 16px;
+}
+.connectionDialog p {
+  margin: 14px 0 20px;
+  line-height: 1.7;
+}
+.connectorActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.connectorActions button {
+  background: var(--soft);
+  padding: 9px 14px;
+}
+.connectorActions button:first-child {
+  background: var(--ink);
+  color: var(--bg);
+}
+.browserDialog {
+  width: min(1080px, 99vw);
+  height: min(870px, 98dvh);
+  max-width: 99vw;
+  max-height: 98dvh;
+  padding: 10px;
+}
+.browserDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.browserDialog header {
+  height: auto;
+  flex-wrap: wrap;
+}
+.browserDialog header strong {
+  min-width: 9em;
+}
+.browserDialog header button {
+  background: var(--soft);
+  font-size: 13px;
+}
+.browserDialog header button:last-child {
+  color: var(--bg);
+  background: var(--ink);
+}
+.browserDialog > span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 8px 0;
+}
+.browserFrame {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--soft);
+  border-radius: 8px;
+}
+.browserFrame canvas {
+  outline: none;
+  touch-action: none;
+}

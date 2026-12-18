@@ -1,3 +1,6 @@
+import { attachBrowser } from "./browser-session.mjs";
+import { browserCommand } from "./access.mjs";
+import { connector } from "./connector.mjs";
 import { marketplace } from "./marketplace.mjs";
 import { origin, routeAccess, authorized, terminal } from "./access.mjs";
 import { createAccounts } from "./accounts.mjs";
@@ -62,6 +65,7 @@ function rpc(method, params, timeout) {
 const apps = marketplace(rpc);
 let sending = 0;
 const accounts = createAccounts(rpc, () => active.size > 0 || sending > 0);
+const connectors = connector({ rpc, apps, locked: accounts.locked });
 socket.on("message", (line) => {
   const m = JSON.parse(line),
     p = m.params || {},
@@ -335,7 +339,25 @@ async function api(body) {
   }
   if (op === "stop")
     return rpc("turn/interrupt", { ...key, turnId: active.get(id)?.id });
-  if (op === "market") return apps.read(body);
+  if (["appIcon", "inspectApp", "installApp", "checkApp"].includes(op)) {
+    try {
+      return await connectors.handle(body);
+    } catch (e) {
+      throw Error(
+        /^[一-龥]/.test(e.message) ? e.message : "暂时无法读取服务器插件状态",
+      );
+    }
+  }
+  if (op === "market") {
+    try {
+      return await apps.read(body);
+    } catch (e) {
+      // The daemon can deliver an account update while the first page loads.
+      if (e.message === "账号已变化，请刷新")
+        return apps.read({ ...body, force: false });
+      throw Error("服务器暂时无法加载应用目录");
+    }
+  }
   if (op === "plugins")
     return installedPlugins(rpc, (await projects()).includes(cwd) ? cwd : home);
   if (op === "skills")
@@ -387,22 +409,38 @@ const assets = {
   "/hl.js": "node_modules/@highlightjs/cdn-assets/highlight.min.js",
   "/hl.css": "node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css",
 };
-http
+const server = http
   .createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; img-src data: https://chatgpt.com/images/ecosystem/ https://files.openai.com; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+      `default-src 'self'; img-src data: blob:; connect-src 'self' ${origin.replace(/^http/, "ws")}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`,
     );
     try {
-      if (await routeAccess(req, res)) return;
+      if (await routeAccess(req, res)) {
+        if (req.url === "/desktop/logout" && res.statusCode < 300)
+          stopBrowser();
+        return;
+      }
       if (!/^\/desktop(?:\/|$)/.test(req.url)) {
         res.writeHead(404);
         return res.end();
       }
       const route = req.url.slice(8);
+      if (
+        /^\/novnc\/(core|vendor)\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.js$/.test(
+          route,
+        )
+      ) {
+        res.setHeader("Content-Type", "text/javascript");
+        return res.end(
+          await fs.readFile(
+            new URL("node_modules/@novnc" + route, import.meta.url),
+          ),
+        );
+      }
       if (Object.hasOwn(assets, route)) {
         res.setHeader(
           "Content-Type",
@@ -474,3 +512,10 @@ http
     }
   })
   .listen(Number(process.env.DESKTOP_PORT || 17684));
+
+const stopBrowser = attachBrowser(server, {
+  authorized,
+  origin,
+  apps,
+  command: browserCommand,
+});
