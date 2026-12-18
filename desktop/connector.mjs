@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -118,7 +119,7 @@ async function pluginInfo(rpc, a) {
         10000,
       );
       if (p.marketplaceName === official && p.apps?.some((x) => x.id === a.id))
-        return { p, pluginName };
+        return { p };
     } catch {}
   }
   return null;
@@ -171,20 +172,27 @@ export function connector({ rpc, apps, locked = () => false }) {
       };
       const state = await runtime(op === "checkApp");
       const result = { connected: !!state?.callable, enabled: state?.enabled };
-      if (result.connected || op === "checkApp") return result;
+      if (result.connected) return result;
       const info = await pluginInfo(rpc, a);
       if (!info) return result;
-      const { p, pluginName } = info,
+      const { p } = info,
         s = p.summary;
-      const installed = await rpc("plugin/installed", {}, 12000);
-      const found = installed.marketplaces
-        .flatMap((m) => m.plugins)
-        .find((x) => x.id === s.id && x.installed);
+      const pluginName = s.remotePluginId;
+      const matches = (x) =>
+        x.installed &&
+        (x.id === s.id || (pluginName && x.remotePluginId === pluginName));
+      async function isInstalled() {
+        const installed = await rpc("plugin/installed", {}, 8000);
+        return installed.marketplaces.some((m) => m.plugins.some(matches));
+      }
+      const found = await isInstalled();
       result.installed = !!found;
       result.author = s.interface?.developerName;
       result.title = s.interface?.displayName || s.name;
       result.installable =
         !found &&
+        typeof pluginName === "string" &&
+        /^[a-zA-Z0-9_~-]{1,256}$/.test(pluginName) &&
         s.installPolicy === "AVAILABLE" &&
         !s.mustShowInstallationInterstitial &&
         p.apps.length === 1 &&
@@ -194,8 +202,10 @@ export function connector({ rpc, apps, locked = () => false }) {
       if (!confirmed || !result.installable) return result;
       if (locked() || apps.find(id) !== a)
         throw Error("账号或目录正在更新，请重新确认");
+      // Remote reads accept a slug. Installation needs the canonical catalog ID.
+      let failure, receipt;
       try {
-        await rpc(
+        receipt = await rpc(
           "plugin/install",
           {
             remoteMarketplaceName: official,
@@ -204,15 +214,36 @@ export function connector({ rpc, apps, locked = () => false }) {
           },
           50000,
         );
-      } catch {
-        throw Error("安装结果尚未确认，请先检查服务器状态");
+      } catch (e) {
+        failure = e;
       }
-      const verify = await rpc("plugin/installed", {}, 12000);
-      result.installed = verify.marketplaces.some((m) =>
-        m.plugins.some((x) => x.id === s.id && x.installed),
-      );
-      if (!result.installed) throw Error("未读到安装记录，请稍后检查状态");
+      // Materialization can lag the receipt. Never retry the mutation here.
+      for (const delay of [0, 300, 800, 1600, 3000]) {
+        if (delay) await wait(delay);
+        if (await isInstalled().catch(() => false)) {
+          result.installed = true;
+          break;
+        }
+        if (failure && /status 4(00|01|03|04|29)\b/.test(failure.message))
+          break;
+      }
+      if (!result.installed) {
+        const message = failure?.message || "";
+        if (/404|plugin not found/i.test(message))
+          throw Error("官方目录未找到对应插件，请刷新目录后重试");
+        if (/401|403/.test(message))
+          throw Error("当前账号无法安装，请检查登录状态和工作区权限");
+        if (/429/.test(message))
+          throw Error("请求过于频繁，请稍后检查安装状态");
+        throw Error(
+          receipt
+            ? "官方已接收安装请求，安装记录仍在同步，请稍后重新检查"
+            : "未收到安装确认，请先重新检查，避免重复安装",
+        );
+      }
+      result.needsAuth = !!receipt?.appsNeedingAuth?.some((x) => x.id === id);
       result.installable = false;
+      if (result.needsAuth) return result;
       const after = await runtime(true).catch(() => null);
       result.connected = !!after?.callable;
       return result;

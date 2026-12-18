@@ -179,10 +179,8 @@ function connectorDialog(app) {
           r.enabled === false
             ? "插件当前已停用，请检查服务器配置。"
             : r.installed
-              ? "插件已安装，尚未确认授权或工具可用。"
+              ? "插件已安装。请在服务器完成账号授权，已授权可直接检查连接。"
               : "尚未连接。请检查账号权限与应用授权。";
-        if (op === "checkApp")
-          actions.append(btn("查看安装状态", () => run("inspectApp")));
       }
       if (!r.installable && r.enabled !== false) {
         message.textContent +=

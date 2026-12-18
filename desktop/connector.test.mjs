@@ -9,12 +9,13 @@ const app = {
   name: "GitHub",
   link: "https://chatgpt.com/apps/github/connector_git",
 };
-function fixture(overrides = {}) {
+function fixture(overrides = {}, { lag = 0, failure = "" } = {}) {
   const calls = [];
   let installed = false,
     callable = false;
   const summary = {
     id: "github@openai-curated-remote",
+    remotePluginId: "plugin_connector_1p_abc",
     installPolicy: "AVAILABLE",
     interface: { displayName: "GitHub" },
   };
@@ -34,13 +35,19 @@ function fixture(overrides = {}) {
     if (method === "plugin/installed")
       return {
         marketplaces: [
-          { plugins: installed ? [{ id: summary.id, installed: true }] : [] },
+          {
+            plugins:
+              installed && lag-- <= 0
+                ? [{ id: summary.id, installed: true }]
+                : [],
+          },
         ],
       };
     if (method === "plugin/install") {
-      assert.equal(p.pluginName, "github");
+      assert.equal(p.pluginName, summary.remotePluginId);
       assert.equal(p.remoteMarketplaceName, "openai-curated-remote");
       assert(p.installAttemptId);
+      if (failure) throw Error(failure);
       installed = true;
       return { appsNeedingAuth: [app] };
     }
@@ -111,4 +118,21 @@ test("package icons remain inside the plugin assets directory", async (t) => {
   await symlink("/etc/hosts", file);
   assert.equal(await installedIcon(p, root), "");
   assert.equal(await installedIcon({ ...p, version: ".." }, root), "");
+});
+
+test("remote install uses the canonical ID and waits for delayed local materialization without a second write", async () => {
+  const f = fixture({}, { lag: 2 });
+  const r = await f.handle("installApp");
+  assert(r.installed && r.needsAuth && !r.connected);
+  assert.equal(f.calls.filter((x) => x === "plugin/install").length, 1);
+  assert.equal((await f.handle("checkApp")).installed, true);
+});
+test("404 is actionable, missing catalog ID never falls back to the slug", async () => {
+  const f = fixture({}, { failure: "status 404 Not Found: Plugin not found" });
+  await assert.rejects(f.handle("installApp"), /官方目录未找到/);
+  const invalid = fixture({
+    summary: { id: "github@openai-curated-remote", installPolicy: "AVAILABLE" },
+  });
+  await invalid.handle("installApp");
+  assert(!invalid.calls.includes("plugin/install"));
 });
