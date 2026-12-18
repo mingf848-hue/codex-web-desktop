@@ -1,0 +1,11 @@
+*
+!desktop/
+!desktop/*.mjs
+!desktop/*.js
+!desktop/*.json
+!desktop/*.html
+!desktop/*.css
+desktop/*.test.mjs
+desktop/*-test.mjs
+desktop/*-browser.mjs
+desktop/.*

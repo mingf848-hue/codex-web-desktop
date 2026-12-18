@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+*.pem
+*.key
+auth.json
+.codex/

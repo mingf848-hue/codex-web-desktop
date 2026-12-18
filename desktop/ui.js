@@ -1,0 +1,1883 @@
+const $ = (s) => document.querySelector(s),
+  el = (tag, text, cls) => {
+    const e = document.createElement(tag);
+    e.textContent = text || "";
+    if (cls) e.className = cls;
+    return e;
+  };
+const btn = (text, fn) => {
+  const b = el("button", text);
+  b.onclick = fn;
+  return b;
+};
+const mobile = () => innerWidth <= 800;
+const feed = $("#feed"),
+  input = $("#input"),
+  project = $("#project"),
+  model = $("#model"),
+  effort = $("#effort"),
+  state = $("#state");
+let rows = [],
+  id = "",
+  archived = false,
+  cursor,
+  older,
+  running = [],
+  models = [],
+  files = [],
+  busy = false,
+  liveText = "",
+  pins = JSON.parse(localStorage.pins || "[]");
+const dialog = $("#login");
+dialog.oncancel = (e) => e.preventDefault();
+function requireLogin() {
+  document.body.classList.add("checking");
+  if (!dialog.open) dialog.showModal();
+}
+const outbox = [];
+let ready = false,
+  liveTurn = "";
+async function api(op, data = {}) {
+  const r = await fetch("/desktop/api", {
+    method: "POST",
+    headers: { "x-desktop": "1" },
+    body: JSON.stringify({ op, ...data }),
+    signal: AbortSignal.timeout(
+      op === "send" ? 15000 : op === "updateCLI" ? 230000 : 60000,
+    ),
+  });
+  if (r.status === 401) {
+    requireLogin();
+    throw Error("请登录");
+  }
+  const result = await r.json().catch(() => null);
+  if (r.ok && result !== null) return result;
+  if (result?.error && r.status < 500) throw Error(result.error);
+  throw new TypeError("服务暂时不可用，请稍后重试");
+}
+async function sendWithReceipt(data) {
+  try {
+    return await api("send", data);
+  } catch (error) {
+    if (!["TypeError", "TimeoutError", "AbortError"].includes(error.name))
+      throw error;
+    // The POST may have succeeded even if the browser lost its response.
+    $("#delivery").textContent = "正在核对发送结果…";
+    const { id, requestId } = data;
+    const receipt = await api("delivery", { id, requestId });
+    if (!receipt?.turn && !receipt?.waitForIdle) throw error;
+    return receipt;
+  }
+}
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  const button = $("form button");
+  button.disabled = true;
+  try {
+    const r = await fetch("/auth", {
+      method: "POST",
+      body: JSON.stringify({ password: $("form input").value }),
+    });
+    if ((await r.json()).ok) location.reload();
+    else
+      $("form p").textContent =
+        r.status === 429
+          ? "尝试次数过多，请稍后重试"
+          : "网页密码错误，请重新输入";
+  } catch {
+    $("form p").textContent = "登录未完成，请检查网络后再试";
+  } finally {
+    button.disabled = false;
+  }
+};
+window.onunhandledrejection = (e) => {
+  status();
+  state.textContent = e.reason.message;
+  controls();
+};
+const systemTheme = matchMedia("(prefers-color-scheme:dark)");
+function appearance() {
+  document.body.classList.toggle(
+    "dark",
+    localStorage.theme === "dark" ||
+      (!["light", "dark"].includes(localStorage.theme) && systemTheme.matches),
+  );
+  const font = localStorage.chatFont,
+    width = localStorage.chatWidth;
+  document.body.dataset.font = ["small", "large"].includes(font)
+    ? font
+    : "normal";
+  document.body.dataset.width = ["narrow", "wide"].includes(width)
+    ? width
+    : "normal";
+}
+appearance();
+systemTheme.addEventListener("change", appearance);
+function preference(root, label, key, items, value, change) {
+  const row = el("label", "", "prefRow"),
+    select = el("select");
+  select.id = key;
+  for (const [id, name] of items) select.add(new Option(name, id));
+  select.value = value;
+  if (select.selectedIndex < 0) select.selectedIndex = 0;
+  select.onchange = () => change(select.value);
+  row.append(el("span", label), select);
+  root.append(row);
+  return select;
+}
+$("#theme").onclick = () => {
+  const r = panel("个性化");
+  r.className = "preferences";
+  const fields = [
+    [
+      "外观",
+      "theme",
+      [
+        ["system", "跟随系统"],
+        ["light", "浅色"],
+        ["dark", "深色"],
+      ],
+      "system",
+    ],
+    [
+      "聊天字号",
+      "chatFont",
+      [
+        ["small", "小 · 14 px"],
+        ["normal", "标准 · 15 px"],
+        ["large", "大 · 18 px"],
+      ],
+      "normal",
+    ],
+    [
+      "聊天宽度",
+      "chatWidth",
+      [
+        ["narrow", "紧凑 · 640 px"],
+        ["normal", "标准 · 798 px"],
+        ["wide", "宽屏 · 1080 px"],
+      ],
+      "normal",
+    ],
+  ];
+  for (const [name, key, opts, def] of fields)
+    preference(r, name, "pref-" + key, opts, localStorage[key] || def, (v) => {
+      localStorage[key] = v;
+      appearance();
+    });
+  const preview = el("div", "文字预览 · 你好，Codex！", "sampleText");
+  r.append(
+    preview,
+    el("p", "修改立即生效，保存在当前浏览器。小屏幕会自动适应可用宽度。"),
+    btn("恢复默认外观", () => {
+      for (const [, key] of fields) localStorage.removeItem(key);
+      appearance();
+      $("#theme").click();
+    }),
+  );
+};
+async function toggleNotifications() {
+  if (!("Notification" in window)) return "此浏览器不支持通知";
+  if (
+    Notification.permission === "granted" &&
+    localStorage.notifications !== "off"
+  ) {
+    localStorage.notifications = "off";
+    return "已关闭通知";
+  }
+  const allowed = await Notification.requestPermission();
+  localStorage.notifications = allowed === "granted" ? "on" : "off";
+  return allowed === "granted"
+    ? "已开启通知"
+    : "未获授权，请检查浏览器的通知权限";
+}
+function settingsPanel() {
+  const r = panel("设置");
+  r.className = "preferences";
+  if (ready) {
+    r.append(el("h3", "新对话默认值"));
+    const options = [...project.options].map((o) => [
+      o.value,
+      o.value === "/home/node" ? "主目录" : o.value.slice(11),
+    ]);
+    const folder = preference(
+      r,
+      "项目",
+      "defaultFolder",
+      options,
+      localStorage.defaultFolder || project.value,
+      () => {},
+    );
+    const base = models.find((m) => m.isDefault) || models[0];
+    const chosen = preference(
+      r,
+      "模型",
+      "defaultModel",
+      models.map((m) => [m.model, m.displayName]),
+      localStorage.defaultModel || base.model,
+      () => reasoning(),
+    );
+    const strength = preference(
+      r,
+      "推理强度",
+      "defaultEffort",
+      [],
+      "",
+      () => {},
+    );
+    function reasoning() {
+      const m = models.find((x) => x.model === chosen.value);
+      strength.replaceChildren();
+      for (const { reasoningEffort: v } of m.supportedReasoningEfforts)
+        strength.add(
+          new Option(
+            {
+              minimal: "极低",
+              low: "低",
+              medium: "中",
+              high: "高",
+              xhigh: "超高",
+              max: "最高",
+              none: "关闭",
+            }[v] || v,
+            v,
+          ),
+        );
+      strength.value =
+        localStorage["defaultEffort:" + m.model] || m.defaultReasoningEffort;
+      if (strength.selectedIndex < 0) strength.selectedIndex = 0;
+      strength.disabled = !strength.length;
+    }
+    reasoning();
+    const feedback = el("p", "保存在当前浏览器，已有对话保留原设置。");
+    feedback.role = "status";
+    const save = btn("保存默认值", () => {
+      localStorage.defaultFolder = folder.value;
+      localStorage.defaultModel = chosen.value;
+      localStorage["defaultEffort:" + chosen.value] = strength.value;
+      sessionStorage.removeItem("chatPickers:");
+      if (!id && !busy) {
+        pickers.load();
+        project.value = folder.value;
+        project.onchange();
+      }
+      feedback.textContent = "已保存，新对话将使用这些设置。";
+    });
+    save.id = "savePreferences";
+    r.append(save, feedback);
+  }
+  const notice = el("p");
+  const toggle = btn("", async () => {
+    notice.textContent = await toggleNotifications();
+    label();
+  });
+  function label() {
+    toggle.textContent =
+      "完成通知 · " +
+      ("Notification" in window &&
+      Notification.permission === "granted" &&
+      localStorage.notifications !== "off"
+        ? "已开启"
+        : "已关闭");
+  }
+  label();
+  r.append(
+    el("h3", "工作台"),
+    toggle,
+    notice,
+    btn("MCP 服务", () => $("#mcp").click()),
+    btn("插件与连接", () => $("#plugins").click()),
+    btn($("#cliVersion").textContent, showVersions),
+  );
+  if (profileData.terminal) {
+    const a = el("a", "打开终端 ↗");
+    a.href = "/";
+    a.target = "_blank";
+    a.rel = "noopener";
+    r.append(a);
+  }
+}
+$("#menu").onclick = () => document.body.classList.toggle("fold");
+if (mobile()) document.body.classList.add("fold");
+$("main").addEventListener("click", (e) => {
+  if (mobile() && !e.target.closest("#menu"))
+    document.body.classList.add("fold");
+});
+const archiveIcon = () => $("#archive svg").cloneNode(true);
+$("#archiveCurrent").prepend(archiveIcon());
+let listVersion = 0,
+  changingArchive = "",
+  undoTimer;
+function groupKey(thread) {
+  return pins.includes(thread.id) ? "置顶" : thread.cwd;
+}
+function draw() {
+  const root = $("#list");
+  root.replaceChildren();
+  const groups = new Map();
+  for (const r of rows) {
+    const key = groupKey(r);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  for (const [k, rs] of [...groups].sort(
+    ([a], [b]) => Number(b === "置顶") - Number(a === "置顶"),
+  )) {
+    const group = btn(
+      k === "/home/node" ? "主目录" : k.split("/").pop(),
+      () => {
+        collapsed.has(k) ? collapsed.delete(k) : collapsed.add(k);
+        draw();
+      },
+    );
+    group.className = "group";
+    group.ariaExpanded = String(!collapsed.has(k));
+    group.prepend($("#folder").content.cloneNode(true));
+    root.append(group);
+    if (collapsed.has(k)) continue;
+    for (const r of rs) {
+      const row = el("div", "", "thread");
+      const active = running.includes(r.id);
+      const b = btn((active ? "● " : "") + r.name, () => openThread(r));
+      b.title = r.name;
+      b.classList.toggle("chosen", r.id === id);
+      row.append(b);
+      if (!archived && !active) {
+        const action = btn("", () => changeArchive(r.id, false));
+        action.className = "quickArchive";
+        action.title = "归档对话";
+        action.ariaLabel = "归档 " + r.name;
+        action.append(archiveIcon());
+        action.disabled = !!changingArchive || (busy && r.id === id);
+        row.append(action);
+      }
+      root.append(row);
+    }
+  }
+  if (cursor) root.append(btn("加载更多", () => list(true)));
+  else if (archived && !rows.length)
+    root.append(el("small", "暂无已归档对话", "empty"));
+}
+async function list(more = false) {
+  const version = ++listVersion,
+    r = await api("list", { cursor: more ? cursor : null, archived });
+  if (version !== listVersion) return;
+  const merged = new Map((more ? rows : []).map((row) => [row.id, row]));
+  for (const row of r.rows) merged.set(row.id, row);
+  rows = [...merged.values()];
+  cursor = r.cursor;
+  running = r.running;
+  draw();
+  controls();
+}
+function promoteThread(directory) {
+  // A list request started before the send receipt may still have the old order.
+  ++listVersion;
+  const current = rows.find((r) => r.id === id) || {
+    id,
+    name: $("#title").textContent,
+    cwd: directory,
+  };
+  selectedThread = current;
+  rows = [current, ...rows.filter((r) => r.id !== id)];
+  collapsed.delete(groupKey(current));
+  const root = $("#list");
+  const before = root.querySelector(".chosen")?.getBoundingClientRect().top;
+  draw();
+  const chosen = root.querySelector(".chosen");
+  const bounds = root.getBoundingClientRect();
+  const rect = chosen.getBoundingClientRect();
+  if (rect.top < bounds.top || rect.bottom > bounds.bottom)
+    root.scrollTop = Math.max(0, root.scrollTop + rect.top - bounds.top - 37);
+  if (before !== chosen.getBoundingClientRect().top)
+    enter(chosen.parentElement, 16);
+}
+function setArchiveMode(value) {
+  ++listVersion;
+  archived = value;
+  rows = [];
+  cursor = null;
+  $("#archive span").textContent = $("#archive").title = value
+    ? "返回对话"
+    : "已归档";
+  $("#archive").classList.toggle("chosen", value);
+  $("#listLabel").textContent = value ? "已归档对话" : "项目";
+  $("#choose").hidden = value;
+  $("#list").scrollTop = 0;
+}
+$("#archive").onclick = () => {
+  if (busy || !ready) return;
+  setArchiveMode(!archived);
+  openThread();
+  list();
+};
+$("#returnToChats").onclick = () => $("#archive").click();
+function copy(text) {
+  return btn("复制", async (e) => {
+    await navigator.clipboard.writeText(text);
+    const button = e.currentTarget || e.target;
+    button.textContent = "已复制";
+    setTimeout(() => (button.textContent = "复制"), 1400);
+  });
+}
+const progress = new Map();
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+function enter(node, offset = 6) {
+  if (reduced.matches || document.hidden) return;
+  node.animate(
+    [
+      { opacity: 0.35, transform: "translateY(" + offset + "px)" },
+      { opacity: 1, transform: "translateY(0)" },
+    ],
+    { duration: 190, easing: "cubic-bezier(.2,.75,.3,1)" },
+  );
+}
+const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+let stream,
+  streamKey = "",
+  phaseStart = 0,
+  phase = "",
+  pollTimer,
+  pollVersion = 0;
+function nearEnd() {
+  return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 100;
+}
+function reveal(a, key) {
+  if (reduced.matches || document.hidden) return;
+  const walker = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
+  const pieces = [];
+  let total = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.parentElement.closest("button")) continue;
+    const str = node.data;
+    const chars = Array.from(segments.segment(str), (x) => x.segment);
+    pieces.push({ node, chars, start: total });
+    total += chars.length;
+  }
+  let shown = Math.min(total, progress.get(key) || 0);
+  if (shown >= total) return;
+  a.classList.add("typing");
+  function paint() {
+    for (const piece of pieces) {
+      const { node, chars, start } = piece;
+      const count = Math.max(0, Math.min(chars.length, shown - start));
+      if (piece.painted === count) continue;
+      piece.painted = count;
+      node.data = chars.slice(0, count).join("");
+    }
+  }
+  paint();
+  let last = performance.now();
+  function frame(now) {
+    if (!a.isConnected) return;
+    const rate = Math.max(44, (total - shown) * 2.6);
+    const step = Math.floor(((now - last) * rate) / 1000);
+    if (step || document.hidden) {
+      const follow = nearEnd();
+      shown = document.hidden ? total : Math.min(total, shown + step);
+      progress.set(key, shown);
+      last = now;
+      paint();
+      if (shown === total) a.classList.remove("typing");
+      if (follow) feed.scrollTop = feed.scrollHeight;
+    }
+    if (shown < total) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+function status(label = "") {
+  if (phase === label && state.classList.contains("working") === !!label)
+    return;
+  phase = label;
+  state.classList.toggle("working", !!label);
+  state.replaceChildren();
+  if (!label) {
+    phaseStart = 0;
+    return;
+  }
+  phaseStart ||= Date.now();
+  state.append(el("span", label, "phase"), el("span", "", "clock"));
+}
+setInterval(() => {
+  const clock = $("#state .clock");
+  if (clock)
+    clock.textContent = Math.floor((Date.now() - phaseStart) / 1000) + " 秒";
+}, 500);
+function watch(turn) {
+  const current = id,
+    key = current + "/" + turn;
+  if (streamKey === key) return;
+  stream?.abort();
+  const controller = (stream = new AbortController());
+  streamKey = key;
+  (async () => {
+    try {
+      const r = await fetch("/desktop/api", {
+        method: "POST",
+        headers: { "x-desktop": "1" },
+        body: JSON.stringify({ op: "stream", id: current, turn }),
+        signal: controller.signal,
+      });
+      if (!r.ok) return;
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done || current !== id || stream !== controller) break;
+        buf += value;
+        const parts = buf.split("\n");
+        buf = parts.pop();
+        for (const line of parts) {
+          const data = JSON.parse(line);
+          if (data.live) live(data);
+        }
+      }
+    } catch {
+    } finally {
+      if (stream === controller) {
+        streamKey = "";
+        if (current === id) schedule(120);
+      }
+    }
+  })();
+}
+function schedule(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, ms);
+}
+
+function render(root, turns, animate) {
+  root.replaceChildren();
+  for (const t of turns) {
+    let index = 0;
+    for (const i of t.items) {
+      if (i.type === "userMessage") {
+        const text = i.content.map((c) => c.text || "[图片]").join("\n");
+        if (
+          text.startsWith("# AGENTS.md") ||
+          text.startsWith("<environment_context>")
+        ) {
+          const d = el("details");
+          d.append(el("summary", "工作区上下文"), el("pre", text));
+          root.append(d);
+        } else root.append(el("div", text, "user"));
+        root.lastElementChild.dataset.item = i.id;
+      } else if (i.type === "agentMessage") {
+        const a = el("div", "", "answer");
+        a.dataset.item = i.id;
+        a.innerHTML = DOMPurify.sanitize(marked.parse(i.text || ""), {
+          ALLOWED_TAGS:
+            "p br h1 h2 h3 h4 h5 h6 pre code a ul ol li strong em table tr td th tbody thead hr blockquote del".split(
+              " ",
+            ),
+          ALLOWED_ATTR: ["href", "class"],
+        });
+        a.querySelectorAll("a").forEach((l) => {
+          l.target = "_blank";
+          l.rel = "noopener noreferrer";
+        });
+        a.querySelectorAll("pre code").forEach((c) => {
+          if (c.textContent.length < 30000) hljs.highlightElement(c);
+          c.parentNode.prepend(copy(c.textContent));
+        });
+        a.append(copy(i.text));
+        root.append(a);
+        if (animate && t.id === animate) reveal(a, t.id + ":" + index++);
+      } else if (i.type !== "reasoning") {
+        const d = el("details");
+        d.append(
+          el(
+            "summary",
+            (i.status === "inProgress" ? "◌ " : "› ") +
+              (i.command || i.tool || i.type),
+          ),
+          el("pre", i.aggregatedOutput || JSON.stringify(i, null, 2)),
+        );
+        root.append(d);
+      }
+    }
+    if (t.error) {
+      const reason = {
+        rateLimitExceeded: "Codex 请求过于频繁，请稍后再试。",
+        unauthorized: "Codex 登录已失效，请在终端重新登录。",
+        contextWindowExceeded: "对话过长，请新建对话后再试。",
+      }[t.error.codexErrorInfo];
+      if (t.error.codexErrorInfo === "usageLimitExceeded")
+        root.append(quotaWarning(t.error.limits));
+      else root.append(el("div", reason || "Codex 未完成这次任务。"));
+      const details = el("details");
+      details.append(el("summary", "错误详情"), el("pre", t.error.message));
+      root.append(details);
+      const message = t.items.findLast((i) => i.type === "userMessage");
+      if (
+        message &&
+        !archived &&
+        message.content.every((c) => c.type === "text")
+      ) {
+        root.append(
+          btn("放回输入框", () => {
+            const text = message.content.map((c) => c.text).join("\n");
+            input.value = [input.value, text].filter(Boolean).join("\n");
+            input.oninput();
+            input.focus();
+          }),
+        );
+      }
+    }
+  }
+}
+let turns = [];
+const expected = new Map();
+function controls() {
+  const active = running.includes(id);
+  $("#stop").hidden = !active;
+  $("#send").ariaLabel = $("#send").title = busy
+    ? "加入发送队列"
+    : active
+      ? "补充消息"
+      : "发送";
+  input.placeholder = active
+    ? "补充要求，按发送加入当前任务"
+    : "向 Codex 提问或描述任务";
+  $("#send").disabled = !ready || (!!id && changingArchive === id);
+  $("#add").disabled = !ready;
+  $("#archive").disabled = busy;
+  $("#archiveCurrent").hidden = !id || archived;
+  $("#archiveCurrent").disabled = busy || active || !!changingArchive;
+  $("#archiveCurrent").title = active ? "任务结束后可归档" : "归档当前对话";
+  $("#archiveIntro").hidden = !archived || !!id;
+  $("#composer").hidden = archived;
+  $("#restore").hidden = !archived || !id;
+  $("#restore").disabled = $("#undoArchive").disabled = !!changingArchive;
+}
+async function changeArchive(target, restore) {
+  if (
+    !target ||
+    changingArchive ||
+    (busy && target === id) ||
+    running.includes(target)
+  )
+    return;
+  changingArchive = target;
+  controls();
+  const notice = $("#archiveNotice");
+  try {
+    await api(restore ? "unarchive" : "archive", { id: target });
+    ++listVersion;
+    rows = rows.filter((r) => r.id !== target);
+    clearTimeout(undoTimer);
+    notice.hidden = restore;
+    if (!restore) {
+      $("#undoArchive").onclick = () => changeArchive(target, true);
+      undoTimer = setTimeout(() => (notice.hidden = true), 8000);
+    }
+    if (target === id) {
+      if (restore) {
+        setArchiveMode(false);
+        $("aside").hidden = true;
+      } else await openThread();
+    }
+  } finally {
+    changingArchive = "";
+    controls();
+    draw();
+  }
+  if (restore && target === id) input.focus();
+  if (!busy) await list();
+}
+$("#archiveCurrent").onclick = () => changeArchive(id, false);
+$("#restore").onclick = () => changeArchive(id, true);
+function live(r) {
+  liveTurn = r.live?.id || "";
+  const near = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+  const text = JSON.stringify([r.live, r.requests]);
+  if (text === liveText) return;
+  liveText = text;
+  if (r.live) {
+    if (!running.includes(id)) {
+      running.push(id);
+      controls();
+      draw();
+    }
+    const items = Object.values(r.live.items);
+    const last = items.at(-1);
+    const phaseLabel = r.requests.length
+      ? "等待确认"
+      : last?.type === "agentMessage" && last.text
+        ? "正在回复"
+        : last?.type === "commandExecution" && last.status === "inProgress"
+          ? "正在执行命令"
+          : last?.type === "mcpToolCall" && last.status === "inProgress"
+            ? "正在使用工具"
+            : "正在思考";
+    status(phaseLabel);
+    if (items.length)
+      render(
+        $("#live"),
+        [{ id: r.live.id, items }],
+        $("#hits").hidden ? r.live.id : undefined,
+      );
+    watch(r.live.id);
+  } else $("#live").replaceChildren();
+  $("#requests").replaceChildren();
+  for (const a of r.requests)
+    $("#requests").append(
+      el("pre", a.label),
+      ...["accept", "decline"].map((x) =>
+        btn(x === "accept" ? "允许一次" : "拒绝", () =>
+          api("approve", { id: a.id, decision: x }),
+        ),
+      ),
+    );
+  if (near) feed.scrollTop = feed.scrollHeight;
+}
+let readVersion = 0;
+async function read(more = false, anchor) {
+  const version = ++readVersion;
+  const current = id,
+    pendingTurn = expected.get(id),
+    r = await api("read", {
+      id,
+      cursor: more ? older : anchor?.turnCursor || null,
+      anchor: !!anchor && !anchor.legacy,
+    });
+  if (version !== readVersion) return;
+  if (current !== id || pendingTurn !== expected.get(id)) return;
+  older = r.cursor;
+  turns = r.turns.concat(more ? turns : []).filter((t) => t.id !== r.live?.id);
+  const pos = feed.scrollHeight,
+    animation = anchor ? undefined : expected.get(id),
+    follow = !animation || nearEnd();
+  if (turns.some((t) => t.id === expected.get(id) && t.status !== "inProgress"))
+    expected.delete(id);
+  render($("#history"), turns, animation);
+  if (older) $("#history").prepend(btn("查看更早消息", () => read(true)));
+  live(r);
+  if (more) feed.scrollTop = feed.scrollHeight - pos;
+  else if (follow) feed.scrollTop = feed.scrollHeight;
+}
+function draft() {
+  const text = [...outbox.map((m) => m.original), input.value]
+    .filter(Boolean)
+    .join("\n");
+  try {
+    if (text) localStorage.setItem("draft:" + id, text);
+    else localStorage.removeItem("draft:" + id);
+  } catch {
+    $("#delivery").textContent = "浏览器存储空间不足，草稿仅保留在当前页面";
+  }
+}
+let selectedThread, pickers;
+async function openThread(r, anchor) {
+  if (busy || !ready) return;
+  selectedThread = r;
+  $("#hits").hidden = !anchor;
+  $("#delivery").textContent = "";
+  $("#continuation").textContent = "";
+  draft();
+  if (!moving && id !== (r?.id || "")) {
+    past.push(id);
+    future.length = 0;
+  }
+  if (id !== (r?.id || "")) files = [];
+  id = r?.id || "";
+  localStorage.current = id;
+  pickers.load(r);
+  input.value = localStorage["draft:" + id] || "";
+  attachments();
+  if (mobile()) document.body.classList.toggle("fold", !!id || !archived);
+  $("aside").hidden = true;
+  $("#title").textContent = r?.name || (archived ? "已归档" : "新对话");
+  $("#welcome").hidden = !!id || archived;
+  $("#history").replaceChildren();
+  $("#live").replaceChildren();
+  $("#requests").replaceChildren();
+  liveText = "";
+  liveTurn = "";
+  stream?.abort();
+  stream = null;
+  streamKey = "";
+  progress.clear();
+  phaseStart = 0;
+  state.textContent = "";
+  phase = "";
+  state.classList.remove("working");
+  if (running.includes(id)) status("正在思考");
+  draw();
+  controls();
+  if (id) {
+    await read(false, anchor);
+    if (r.id === id && !anchor) enter($("#history"));
+  } else if (!archived) input.focus();
+}
+$("#new").onclick = () => {
+  if (archived) $("#archive").click();
+  else openThread();
+};
+function cwd() {
+  return (
+    rows.find((r) => r.id === id)?.cwd ||
+    (selectedThread?.id === id && selectedThread.cwd) ||
+    project.value
+  );
+}
+function panel(title) {
+  $("aside").hidden = false;
+  $("#panel").textContent = title;
+  const root = el("div");
+  $("#content").replaceChildren(root);
+  if (mobile()) document.body.classList.add("fold");
+  return root;
+}
+$("#close").onclick = () => ($("aside").hidden = true);
+$("#more").onclick = () => {
+  const root = panel("会话选项");
+  root.append(
+    btn("搜索对话", () => showFinder(id ? "current" : "all")),
+    btn("刷新列表", () => list()),
+    btn("Codex CLI 更新", showVersions),
+    btn("切换完成通知", async () => {
+      state.textContent = await toggleNotifications();
+    }),
+  );
+  if (!id) return;
+  root.append(
+    btn(pins.includes(id) ? "取消置顶" : "置顶", () => {
+      pins = pins.includes(id) ? pins.filter((x) => x !== id) : [id, ...pins];
+      localStorage.pins = JSON.stringify(pins);
+      draw();
+      $("#close").click();
+    }),
+    btn("重命名", async () => {
+      const name = prompt("会话名称");
+      if (name) {
+        await api("rename", { id, name });
+        $("#title").textContent = name;
+        await list();
+      }
+    }),
+    btn(archived ? "恢复" : "归档", () => changeArchive(id, archived)),
+  );
+};
+async function browse(file = "") {
+  const data = await api("files", { file, cwd: cwd() });
+  const root = panel(file || cwd());
+  if (file)
+    root.append(
+      btn("← 上一级", () => browse(file.split("/").slice(0, -1).join("/"))),
+    );
+  if (typeof data === "string") root.append(el("pre", data));
+  else
+    for (const f of data)
+      root.append(
+        btn((f.dir ? "▸ " : "　") + f.name, () =>
+          browse([file, f.name].filter(Boolean).join("/")),
+        ),
+      );
+}
+$("#files").onclick = () => browse();
+$("#diff").onclick = async () => {
+  const root = panel("Git 变更");
+  const d = await api("diff", { cwd: cwd() });
+  root.append(el("pre", d.trim() || "没有变更"));
+};
+for (const [op, label] of [
+  ["skills", "技能"],
+  ["plugins", "插件"],
+  ["mcp", "MCP 服务"],
+]) {
+  const show = async () => {
+    if (op === "plugins") return showMarket();
+    const root = panel(label);
+    root.textContent = "正在加载" + label + "…";
+    try {
+      const data = await api(op, { cwd: cwd() });
+      const filter = el("input"),
+        list = el("div"),
+        tools = el("div", "", "panelTools");
+      filter.type = "search";
+      filter.placeholder = "搜索" + label;
+      filter.setAttribute("aria-label", filter.placeholder);
+      tools.append(filter, btn("刷新", show));
+      root.replaceChildren(tools, list);
+      filter.oninput = () => {
+        const matches = data.filter((x) =>
+          x.toLowerCase().includes(filter.value.trim().toLowerCase()),
+        );
+        list.replaceChildren(
+          el("small", "共 " + matches.length + " 项"),
+          ...matches.map((x) => el("div", x, "resourceName")),
+        );
+      };
+      filter.oninput();
+    } catch {
+      root.replaceChildren(
+        el("p", label + "加载失败，请稍后重试。"),
+        btn("重新加载", show),
+      );
+    }
+  };
+  $("#" + op).onclick = show;
+}
+const MiB = 1024 * 1024;
+const transfers = new WeakMap();
+let uploading;
+function fileSize(bytes) {
+  return bytes < 1024
+    ? bytes + " B"
+    : bytes < MiB
+      ? Math.ceil(bytes / 1024) + " KB"
+      : (bytes / MiB).toFixed(1) + " MB";
+}
+$("#cancelUpload").onclick = () => uploading?.abort();
+for (const event of ["dragover", "drop"])
+  $("main").addEventListener(event, (e) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    if (event === "drop" && ready && !archived) add(e.dataTransfer.files);
+  });
+
+async function sendChunk(state, bytes, signal) {
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  const digest = Array.from(new Uint8Array(hash), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+  for (let i = 0; ; i++) {
+    try {
+      const r = await fetch("/desktop/upload", {
+        method: "POST",
+        body: bytes,
+        headers: {
+          "x-desktop": "1",
+          "x-upload-id": state.id,
+          "x-upload-offset": String(state.offset),
+          "x-chunk-sha256": digest,
+          "x-chunk-size": String(bytes.byteLength),
+        },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      });
+      if (r.status === 401) {
+        requireLogin();
+        throw Error("请登录");
+      }
+      if (r.status >= 500) throw new TypeError();
+      const result = await r.json().catch(() => null);
+      if (!r.ok || result?.offset !== state.offset + bytes.byteLength)
+        throw Error(result?.error || "分块上传失败");
+      state.offset = result.offset;
+      return;
+    } catch (e) {
+      if (
+        signal.aborted ||
+        !["TypeError", "TimeoutError"].includes(e.name) ||
+        i >= 2
+      )
+        throw e;
+      await new Promise((resolve) => setTimeout(resolve, 700 * (i + 1)));
+    }
+  }
+}
+
+async function uploadFiles(items) {
+  if (!items.length) return [];
+  const progress = $("#uploadProgress"),
+    label = progress.querySelector("span"),
+    bar = progress.querySelector("progress");
+  uploading = new AbortController();
+  const signal = uploading.signal;
+  progress.hidden = false;
+  const ids = [];
+  try {
+    for (const [i, f] of items.entries()) {
+      const show = (offset) => {
+        const percent = Math.floor((offset / f.size) * 100);
+        label.textContent =
+          "上传 " +
+          (i + 1) +
+          "/" +
+          items.length +
+          " · " +
+          percent +
+          "% · " +
+          f.name;
+        bar.value = percent;
+      };
+      show(0);
+      signal.throwIfAborted();
+      let state = transfers.get(f);
+      if (!state || Date.now() - state.started > 12 * 3600000) {
+        state = await api("beginUpload", { name: f.name, size: f.size });
+        state.started = Date.now();
+        transfers.set(f, state);
+      }
+      while (state.offset < f.size) {
+        signal.throwIfAborted();
+        const bytes = await f
+          .slice(state.offset, state.offset + state.chunkSize)
+          .arrayBuffer();
+        await sendChunk(state, bytes, signal);
+        show(state.offset);
+      }
+      ids.push(state.id);
+    }
+    signal.throwIfAborted();
+    return ids;
+  } catch (e) {
+    throw Error(
+      (signal.aborted
+        ? "上传已取消"
+        : "上传失败：" + (e.name === "TypeError" ? "网络中断" : e.message)) +
+        "。消息尚未发送，文件已保留。",
+    );
+  } finally {
+    uploading = null;
+    progress.hidden = true;
+  }
+}
+function attachments() {
+  $("#fileHint").hidden = !files.length;
+  $("#attachments").replaceChildren(
+    ...files.map((f, i) =>
+      btn(f.name + " · " + fileSize(f.size) + " ×", () => {
+        files.splice(i, 1);
+        attachments();
+      }),
+    ),
+  );
+}
+function add(items) {
+  let total = files.reduce((sum, f) => sum + f.size, 0);
+  const rejected = [];
+  for (const f of items) {
+    if (
+      !f.size ||
+      f.size > 512 * MiB ||
+      files.length >= 32 ||
+      total + f.size > 1024 * MiB
+    ) {
+      rejected.push(f.name);
+      continue;
+    }
+    total += f.size;
+    files.push(f);
+  }
+  if (rejected.length)
+    $("#delivery").textContent =
+      "未添加 " +
+      rejected.join("、") +
+      "。文件不能为空，最多 32 个，单个 512 MB，合计 1 GB。";
+  attachments();
+}
+$("#add").onclick = () => $("#upload").click();
+$("#upload").onchange = (e) => {
+  add(e.target.files);
+  e.target.value = "";
+};
+input.onpaste = (e) => {
+  if (e.clipboardData.files.length) {
+    e.preventDefault();
+    add(e.clipboardData.files);
+  }
+};
+input.oninput = () => {
+  input.style.height = "auto";
+  input.style.height = input.scrollHeight + "px";
+  draft();
+};
+function send() {
+  if (id && changingArchive === id) return;
+  if (!ready || archived || (!input.value.trim() && !files.length)) return;
+  if (!$("#hits").hidden) {
+    $("#hits").hidden = true;
+    read().catch(() => schedule(100));
+  }
+  outbox.push({
+    original: input.value,
+    files,
+    cwd: cwd(),
+    model: model.value,
+    effort: effort.value,
+    requestId: crypto.randomUUID(),
+  });
+  input.value = "";
+  files = [];
+  attachments();
+  input.oninput();
+  input.focus();
+  updateQueue();
+  if (!busy) drain();
+}
+function updateQueue() {
+  const pending = $("#outbox");
+  pending.textContent = outbox.length
+    ? (outbox.length > 1 ? "待发送 " + outbox.length + " 条 · " : "发送中 · ") +
+      (outbox[0].original.trim() || outbox[0].files[0].name).slice(0, 80)
+    : "";
+}
+async function drain() {
+  busy = true;
+  ++pollVersion;
+  schedule(1000);
+  controls();
+  try {
+    while (outbox.length) {
+      await deliverNext(outbox[0]);
+    }
+  } catch (error) {
+    // Keep later messages in order, including anything typed during the wait.
+    input.value = [...outbox.map((m) => m.original), input.value]
+      .filter(Boolean)
+      .join("\n");
+    files = [...outbox.flatMap((m) => m.files), ...files];
+    outbox.length = 0;
+    attachments();
+    input.oninput();
+    updateQueue();
+    if (!running.includes(id)) status();
+    $("#delivery").textContent = [
+      "TimeoutError",
+      "TypeError",
+      "AbortError",
+    ].includes(error.name)
+      ? "发送确认中断，草稿已保留。请核对会话后再重试。"
+      : error.message;
+  } finally {
+    busy = false;
+    controls();
+    schedule(100);
+  }
+}
+async function deliverNext({
+  original,
+  files: sentFiles,
+  requestId,
+  ...settings
+}) {
+  const originalId = id,
+    active = running.includes(id);
+  const notice = $("#delivery");
+  notice.textContent = active ? "正在补充消息…" : "";
+  if (!active) status("正在发送");
+  let waiting;
+  try {
+    const uploads = await uploadFiles(sentFiles);
+    const text = original;
+    waiting = setTimeout(() => {
+      notice.textContent = "正在等待服务确认，仍可继续发送…";
+    }, 3000);
+    const payload = {
+      id,
+      text,
+      uploads,
+      requestId,
+      ...settings,
+      targetTurn: active ? liveTurn || undefined : undefined,
+    };
+    let r = await sendWithReceipt(payload);
+    while (r.waitForIdle) {
+      clearTimeout(waiting);
+      notice.textContent = "正在压缩上下文或审查，结束后会自动发送。";
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      } while ((await api("live", { id: r.id })).live);
+      // The previous request was explicitly rejected before delivery.
+      payload.requestId = crypto.randomUUID();
+      payload.targetTurn = undefined;
+      notice.textContent = "";
+      r = await sendWithReceipt(payload);
+    }
+    outbox.shift();
+    updateQueue();
+    if (originalId !== r.id) {
+      localStorage.removeItem("draft:" + originalId);
+      id = r.id;
+      pickers.adopt(originalId);
+      if (r.forked) {
+        $("#title").textContent = "副本 · " + $("#title").textContent;
+        $("#continuation").textContent =
+          "已在副本中继续。原终端后续进度不会同步到这里。";
+        $("#live").replaceChildren();
+        $("#requests").replaceChildren();
+      }
+    }
+    liveTurn = r.turn;
+    liveText = "";
+    draft();
+    expected.set(id, r.turn);
+    localStorage.current = id;
+    $("#welcome").hidden = true;
+    if (!running.includes(id)) running.push(id);
+    notice.textContent = r.steered ? "已加入当前任务" : "";
+    if (r.steered)
+      setTimeout(() => {
+        if (notice.textContent === "已加入当前任务") notice.textContent = "";
+      }, 2400);
+    else status("正在思考");
+    watch(r.turn);
+    schedule(450);
+    const preview = [text, ...sentFiles.map((f) => "📎 " + f.name)]
+      .filter(Boolean)
+      .join("\n");
+    if (
+      !r.steered ||
+      ![...$("#live").querySelectorAll(".user")].some(
+        (x) => x.textContent === text,
+      )
+    ) {
+      const message = el("div", preview, "user");
+      $("#live").append(message);
+      enter(message);
+    }
+    feed.scrollTop = feed.scrollHeight;
+    if (!originalId) $("#title").textContent = preview.slice(0, 40);
+    promoteThread(settings.cwd);
+  } finally {
+    clearTimeout(waiting);
+  }
+}
+$("#stop").onclick = async () => {
+  await api("stop", { id });
+  schedule(100);
+};
+$("#send").onclick = send;
+input.onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !mobile()) {
+    e.preventDefault();
+    send();
+  }
+};
+async function poll() {
+  const version = ++pollVersion;
+  try {
+    if (!dialog.open) {
+      const current = id,
+        r = await api("live", { id });
+      if (current !== id || version !== pollVersion) return;
+      if (busy) {
+        if (id && r.live && !streamKey) live(r);
+        return;
+      }
+      const done = running.filter((x) => !r.running.includes(x));
+      if (
+        done.length &&
+        localStorage.notifications !== "off" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      )
+        new Notification("Codex 任务已结束");
+      if (running.join() !== r.running.join()) {
+        running = r.running;
+        controls();
+        draw();
+      }
+      if (done.length) refreshUsage();
+      if (done.includes(id) || (expected.has(id) && !r.live)) {
+        status();
+        stream?.abort();
+        stream = null;
+        streamKey = "";
+        if ($("#hits").hidden) await read();
+        if (version !== pollVersion) return;
+        await list();
+        controls();
+      } else if (id && !streamKey) live(r);
+      if (state.textContent === "连接中断，正在重试…") state.textContent = "";
+    }
+  } catch {
+    status();
+    state.textContent = "连接中断，正在重试…";
+  } finally {
+    if (version === pollVersion)
+      schedule(running.length || expected.has(id) ? 1100 : 5000);
+  }
+}
+let versions,
+  versionBusy = false,
+  versionError = "",
+  versionPanel,
+  lastCheck = 0,
+  announced;
+function drawVersion() {
+  const button = $("#cliVersion"),
+    notice = $("#cliNotice");
+  button.textContent =
+    "Codex CLI " +
+    (versions?.current || "") +
+    " · " +
+    (versionBusy ? "检查中" : versions?.available ? "有新版本" : "检查更新");
+  notice.hidden = !versions?.available && !versions?.updating;
+  notice.textContent = versions?.updating
+    ? "正在更新 Codex CLI…"
+    : "Codex CLI " + (versions?.latest || "") + " 可用 · 查看更新";
+  if (!versionPanel?.isConnected) return;
+  const root = versionPanel;
+  root.replaceChildren();
+  if (versions?.current) {
+    root.append(
+      el("p", "终端 CLI　" + versions.current),
+      el("p", "最新稳定版　" + versions.latest),
+      el("p", "网页后台　" + (versions.backend || "未知")),
+    );
+  }
+  const status =
+    versionError ||
+    (versions?.updating
+      ? "正在安装并校验，请稍候…"
+      : versionBusy
+        ? "正在检查更新…"
+        : versions?.available
+          ? "有新的稳定版可用。"
+          : "CLI 已是最新稳定版。");
+  root.append(el("p", status));
+  if (versions?.available && !versions.updating && !versionBusy) {
+    const install = btn("更新至 " + versions.latest, async () => {
+      const version = versions.latest;
+      if (
+        !confirm(
+          "将终端 Codex CLI 更新至 " +
+            version +
+            "？已打开的终端下次启动 Codex 时使用新版本，网页后台不会重启。",
+        )
+      )
+        return;
+      versions.updating = true;
+      versionError = "";
+      drawVersion();
+      try {
+        versions = await api("updateCLI", { version });
+        if (versions.current !== version) throw Error("请重新检查更新结果");
+        lastCheck = Date.now();
+      } catch (e) {
+        versionError = e.message;
+        versions.updating = false;
+      }
+      drawVersion();
+    });
+    root.append(install);
+  }
+  const check = btn("重新检查", () => checkVersion(true));
+  check.disabled = versionBusy || !!versions?.updating;
+  root.append(
+    check,
+    el("small", "更新仅影响下次启动的终端 CLI。网页后台由 Codex 单独管理。"),
+  );
+}
+function showVersions() {
+  versionPanel = panel("Codex CLI 更新");
+  drawVersion();
+  if (!versions?.updating) checkVersion(true);
+}
+async function checkVersion(force = false) {
+  if (
+    !ready ||
+    dialog.open ||
+    versionBusy ||
+    (!force && Date.now() - lastCheck < 15 * 60000)
+  )
+    return;
+  versionBusy = true;
+  versionError = "";
+  drawVersion();
+  try {
+    versions = await api("cliVersion", { force });
+    lastCheck = Date.now();
+    if (versions.updating) {
+      setTimeout(() => checkVersion(true), 4000);
+    } else if (versions.available && announced !== versions.latest) {
+      announced = versions.latest;
+      if (
+        localStorage.notifications !== "off" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          new Notification("Codex CLI " + versions.latest + " 可更新");
+        } catch {}
+      }
+    }
+  } catch {
+    versionError = "暂时无法检查版本，请稍后重试。";
+  } finally {
+    versionBusy = false;
+    drawVersion();
+  }
+}
+$("#cliVersion").onclick = $("#cliNotice").onclick = showVersions;
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkVersion();
+});
+setInterval(() => checkVersion(), 60000);
+
+function usagePeriod(minutes) {
+  if (!minutes) return "用量";
+  if (minutes === 10080) return "每周";
+  if (minutes % 1440 === 0) return minutes / 1440 + " 天";
+  if (minutes % 60 === 0) return minutes / 60 + " 小时";
+  return minutes + " 分钟";
+}
+const usageButton = $("#usage"),
+  usageStatus = $("#usageStatus"),
+  refreshButton = $("#refreshUsage");
+const dubaiZone = "Asia/Dubai";
+const resetDate = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: dubaiZone,
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+function dubaiTime(seconds) {
+  return resetDate.format(seconds * 1000) + "（迪拜时间）";
+}
+function quotaWarning(limits) {
+  const warning = el("div", "", "quotaWarning");
+  warning.setAttribute("role", "note");
+  for (const { windowDurationMins, resetsAt } of limits?.length
+    ? limits
+    : [{}]) {
+    const period =
+      windowDurationMins === 10080
+        ? "周"
+        : windowDurationMins
+          ? usagePeriod(windowDurationMins)
+          : "账号";
+    const past = resetsAt && resetsAt * 1000 < Date.now();
+    const title = "Codex " + period + "额度" + (past ? "曾用尽" : "已用尽");
+    const time = resetsAt
+      ? (past ? "当时的重置时间为 " : "预计恢复时间为 ") + dubaiTime(resetsAt)
+      : "后台未提供恢复时间";
+    warning.append(
+      el("div", title + (windowDurationMins ? "" : "（周期未知）")),
+      el("div", time),
+    );
+  }
+  return warning;
+}
+async function refreshUsage() {
+  if (!ready || dialog.open || document.hidden || refreshButton.disabled)
+    return;
+  refreshButton.disabled = true;
+  usageStatus.textContent = "正在查询…";
+  try {
+    const { windows = [], allowed } = await api("usage");
+    const summaries = [],
+      root = $("#usageWindows");
+    root.replaceChildren();
+    if (allowed === false)
+      root.append(el("p", "当前账号的套餐用量已受限。", "quotaWarning"));
+    for (const { name, usedPercent, windowDurationMins, resetsAt } of windows) {
+      const period = usagePeriod(windowDurationMins);
+      const left = Math.round(Math.max(0, 100 - usedPercent) * 100) / 100;
+      const label = [name, period].filter(Boolean).join(" ");
+      const block = el("div"),
+        heading = el("div", "", "usageLabel");
+      heading.append(el("span", label), el("b", "剩余 " + left + "%"));
+      const bar = el("progress");
+      bar.max = 100;
+      bar.value = left;
+      bar.classList.toggle("low", left <= 15);
+      bar.setAttribute("aria-label", label + "剩余用量");
+      if (left === 0) block.classList.add("exhausted");
+      const reset = resetsAt ? dubaiTime(resetsAt) + " 重置" : "重置时间未知";
+      block.append(
+        heading,
+        bar,
+        el("small", "已用 " + usedPercent + "% · " + reset),
+      );
+      root.append(block);
+      summaries.push({ label, left, name });
+    }
+    const primary = summaries.filter((s) => !s.name);
+    const tightest = (primary.length ? primary : summaries).sort(
+      (a, b) => a.left - b.left,
+    )[0];
+    const used = windows[0]?.usedPercent;
+    $("#usageArc").setAttribute(
+      "stroke-dasharray",
+      Number.isFinite(used)
+        ? Math.max(0, Math.min(100, 100 - used)) + " 100"
+        : "0 100",
+    );
+    $("#profileUsage").title = Number.isFinite(used)
+      ? "当前用量窗口剩余 " + (100 - used) + "%"
+      : "用量限额";
+    usageButton.classList.toggle(
+      "exhausted",
+      allowed === false || tightest?.left === 0,
+    );
+    usageButton.textContent =
+      tightest?.left === 0
+        ? tightest.label + "额度已用尽"
+        : allowed === false
+          ? "用量受限"
+          : tightest
+            ? tightest.label + "剩余 " + tightest.left + "%"
+            : "用量限额";
+    usageButton.title = [
+      "用量限额",
+      ...summaries.map((s) => s.label + "剩余 " + s.left + "%"),
+    ].join(" · ");
+    usageStatus.textContent = windows.length
+      ? "更新于 " +
+        new Date().toLocaleTimeString("zh-CN", {
+          timeZone: dubaiZone,
+          hourCycle: "h23",
+        }) +
+        "（迪拜时间）"
+      : "后台暂未提供限额数据";
+  } catch {
+    usageButton.classList.remove("exhausted");
+    usageButton.textContent = "用量限额";
+    usageButton.title = "用量限额";
+    $("#usageWindows").replaceChildren();
+    usageStatus.textContent = "暂时无法获取用量，请点击刷新重试。";
+  } finally {
+    refreshButton.disabled = false;
+  }
+}
+refreshButton.onclick = refreshUsage;
+$("#usagePanel").addEventListener("toggle", (e) => {
+  if (e.newState === "open") refreshUsage();
+});
+document.addEventListener("visibilitychange", refreshUsage);
+setInterval(refreshUsage, 60000);
+async function init() {
+  let data;
+  try {
+    data = await api("init");
+    document.body.classList.remove("checking");
+    refreshProfile();
+    if (data.needsLogin) {
+      document.body.classList.add("needsLogin");
+      state.textContent = "请先登录 Codex 账号";
+      $("#accounts").click();
+      return;
+    }
+    await list();
+  } catch {
+    if (!dialog.open) {
+      document.body.classList.remove("checking");
+      state.textContent = "连接中断，正在重试…";
+      setTimeout(init, 2500);
+    }
+    return;
+  }
+  models = data.models;
+  for (const p of data.projects) project.add(new Option(p, p));
+  pickers = setupPickers();
+  const saved = localStorage.current;
+  ready = true;
+  refreshUsage();
+  checkVersion();
+  try {
+    await openThread(rows.find((x) => x.id === saved));
+  } finally {
+    poll();
+  }
+}
+const collapsed = new Set(),
+  past = [],
+  future = [];
+let moving = false;
+function move(from, to) {
+  if (!from.length || busy) return;
+  moving = true;
+  to.push(id);
+  const target = from.pop();
+  openThread(rows.find((r) => r.id === target));
+  moving = false;
+}
+$("#back").onclick = () => move(past, future);
+$("#next").onclick = () => move(future, past);
+$("#collapse").onclick = () => $("#menu").click();
+$("#compose").onclick = () => $("#new").click();
+const popup = $("#popup");
+function menu(anchor, title, options, selected, action) {
+  popup.replaceChildren(el("small", title));
+  for (const [value, label] of options) {
+    const item = btn(label, () => {
+      popup.hidePopover();
+      anchor.focus();
+      action(value);
+    });
+    if (value === selected) {
+      item.className = "current";
+      item.append($("#tick").content.cloneNode(true));
+    }
+    popup.append(item);
+  }
+  popup.showPopover();
+  const r = anchor.getBoundingClientRect();
+  const above = r.top > innerHeight - r.bottom;
+  popup.style.maxHeight =
+    Math.max(120, (above ? r.top : innerHeight - r.bottom) - 16) + "px";
+  popup.style.left =
+    Math.max(
+      8,
+      Math.min(innerWidth - popup.offsetWidth - 8, r.right - popup.offsetWidth),
+    ) + "px";
+  popup.style.top =
+    (above ? r.top - popup.offsetHeight - 6 : r.bottom + 6) + "px";
+  const first =
+    popup.querySelector(".current") || popup.querySelector("button");
+  first?.focus({ preventScroll: true });
+  first?.scrollIntoView({ block: "nearest" });
+}
+popup.onkeydown = (e) => {
+  if (!["ArrowUp", "ArrowDown"].includes(e.key)) return;
+  e.preventDefault();
+  const items = [...popup.querySelectorAll("button")];
+  items[
+    (items.indexOf(document.activeElement) +
+      (e.key === "ArrowUp" ? -1 : 1) +
+      items.length) %
+      items.length
+  ].focus();
+};
+window.addEventListener("resize", () => popup.hidePopover());
+$("#tools").onclick = () =>
+  menu(
+    $("#tools"),
+    "工具",
+    [
+      ["plugins", "插件"],
+      ["skills", "技能"],
+      ["mcp", "MCP"],
+      ["files", "文件"],
+    ],
+    null,
+    (x) => $("#" + x).click(),
+  );
+$("#choose").onclick = () => {
+  $("#new").click();
+  $("#workspace").click();
+};
+function setupPickers() {
+  const labels = {
+    none: "关闭",
+    minimal: "极低",
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "超高",
+    max: "最高",
+    ultra: "极高",
+  };
+  const fallback = models.find((m) => m.isDefault) || models[0];
+  for (const m of models) model.add(new Option(m.displayName, m.model));
+  // The empty composer has no thread ID until its first send is confirmed.
+  const key = (threadId) => "chatPickers:" + threadId;
+  const store = () => (id ? localStorage : sessionStorage);
+  let efforts = {};
+  function load(thread) {
+    let saved;
+    try {
+      saved = JSON.parse(store().getItem(key(id)));
+    } catch {
+      // Corrupt browser data must not prevent opening a thread.
+    }
+    efforts = { ...saved?.efforts };
+    // Keep pre-upgrade global preferences as read-only defaults.
+    const previous = models.find((m) => m.model === thread?.model);
+    const preferred = [
+      saved?.model,
+      previous?.model,
+      !id && localStorage.defaultModel,
+      localStorage.model,
+    ];
+    if (
+      !id &&
+      [...project.options].some((o) => o.value === localStorage.defaultFolder)
+    ) {
+      project.value = localStorage.defaultFolder;
+      project.onchange();
+    }
+    model.value =
+      preferred.find((value) => models.some((m) => m.model === value)) ||
+      fallback.model;
+    if (thread?.reasoningEffort)
+      efforts[previous?.model || model.value] ??= thread.reasoningEffort;
+    update();
+  }
+  function save() {
+    if (effort.value) efforts[model.value] = effort.value;
+    try {
+      store().setItem(key(id), JSON.stringify({ model: model.value, efforts }));
+    } catch {
+      $("#delivery").textContent = "浏览器未能保存当前对话的模型和推理强度";
+    }
+  }
+  const update = () => {
+    const m = models.find((x) => x.model === model.value);
+    effort.replaceChildren();
+    for (const { reasoningEffort: v } of m.supportedReasoningEfforts)
+      effort.add(new Option(labels[v] || v, v));
+    effort.value =
+      efforts[m.model] ||
+      (!id && localStorage["defaultEffort:" + m.model]) ||
+      localStorage["effort:" + m.model] ||
+      m.defaultReasoningEffort;
+    if (effort.selectedIndex < 0) effort.value = m.defaultReasoningEffort;
+    if (effort.selectedIndex < 0) effort.selectedIndex = 0;
+    $("#models span").textContent = m.displayName;
+    $("#reason span").textContent = effort.selectedOptions[0]?.text || "默认";
+    $("#reason").hidden = !effort.length;
+  };
+  model.onchange = () => {
+    update();
+    save();
+  };
+  effort.onchange = () => {
+    save();
+    update();
+  };
+  project.onchange = () => {
+    $("#workspace span").textContent =
+      project.value === "/home/node"
+        ? "主目录"
+        : project.value.split("/").pop();
+    localStorage.cwd = project.value;
+  };
+  if ([...project.options].some((o) => o.value === localStorage.cwd))
+    project.value = localStorage.cwd;
+  project.onchange();
+  for (const [button, select, title] of [
+    ["models", model, "选择模型（仅当前对话）"],
+    ["reason", effort, "推理强度（仅当前对话）"],
+    ["workspace", project, "选择项目"],
+  ]) {
+    const anchor = $("#" + button);
+    anchor.onclick = () =>
+      menu(
+        anchor,
+        title,
+        [...select.options].map((o) => [
+          o.value,
+          select === project
+            ? o.value === "/home/node"
+              ? "主目录"
+              : o.text.split("/").pop()
+            : o.text,
+        ]),
+        select.value,
+        (value) => {
+          select.value = value;
+          select.onchange();
+        },
+      );
+  }
+  return {
+    load,
+    adopt(originalId) {
+      // An in-flight message retains its own snapshot. Keep any newer choice
+      // for the next turn, and leave the original untouched when forking.
+      save();
+      if (!originalId) sessionStorage.removeItem(key(""));
+    },
+  };
+}
+const profileMenu = $("#profileMenu");
+let profileData = {};
+const menuIcons = {
+  accounts: "M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4",
+  theme: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm4 5-2 6-6 2 2-6Z",
+  personal:
+    "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM9 10a3 3 0 1 0 6 0 3 3 0 0 0-6 0ZM6 18q6-7 12 0",
+  settings:
+    "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM10 2h4l1 3 3-1 2 3-1 3 3 1v3l-3 1 1 3-3 2-3-1-1 3h-3l-1-3-3 1-2-3 1-3-3-1v-3l3-1-1-3 3-2 2 1Z",
+  help: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM9 9a3 3 0 1 1 5 2l-2 2v1m0 3h.01",
+  signout: "M10 4H4v16h6m0-8h11m-4-4 4 4-4 4",
+};
+for (const [key, path] of Object.entries(menuIcons)) {
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
+    shape = document.createElementNS(icon.namespaceURI, "path");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  shape.setAttribute("d", path);
+  icon.append(shape);
+  $("#" + key).prepend(icon);
+}
+async function refreshProfile() {
+  try {
+    const info = await api("profile");
+    profileData = info;
+    const name = info.name || "Codex";
+    document
+      .querySelectorAll(".profileName")
+      .forEach((n) => (n.textContent = name));
+    document
+      .querySelectorAll(".initials")
+      .forEach(
+        (n) =>
+          (n.textContent = Array.from(name).slice(0, 2).join("").toUpperCase()),
+      );
+    $("#profilePlan").textContent = info.plan
+      ? info.plan[0].toUpperCase() + info.plan.slice(1)
+      : "登录 Codex";
+  } catch {}
+}
+profileMenu.addEventListener("beforetoggle", (e) => {
+  if (e.newState !== "open") return;
+  const r = $("#profile").getBoundingClientRect();
+  profileMenu.style.left = Math.max(6, r.left) + "px";
+  profileMenu.style.bottom = innerHeight - r.top + 5 + "px";
+  refreshProfile();
+});
+profileMenu.addEventListener("click", (e) => {
+  if (e.target.closest("button")) profileMenu.hidePopover();
+});
+$("#profileUsage").onclick = () => {
+  $("#usage").click();
+};
+$("#userDetails").onclick = $("#personal").onclick = () => {
+  const r = panel("个人资料");
+  for (const [key, val] of [
+    ["昵称", profileData.name],
+    ["邮箱", profileData.email],
+    ["套餐", profileData.plan],
+    ["工作区", profileData.workspace],
+  ]) {
+    if (val) r.append(el("small", key), el("p", val));
+  }
+  r.append(btn("切换账号", () => $("#accounts").click()));
+};
+$("#settings").onclick = settingsPanel;
+$("#help").onclick = () => {
+  const r = panel("帮助");
+  for (const [name, desc] of [
+    ["登录", "网页密码仅用于访问工作台。通过左下角的切换账号登录 Codex。"],
+    [
+      "连接应用",
+      "打开插件，搜索应用，点击 ＋ 后在官方页面授权，返回工作台刷新状态。",
+    ],
+    ["退出", "只退出此浏览器的工作台，不会移除服务器上的 Codex 登录。"],
+  ])
+    r.append(el("b", name), el("p", desc));
+  const link = el("a", "Codex 文档 ↗");
+  link.href = "https://developers.openai.com/codex/";
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  r.append(link);
+};
+$("#signout").onclick = async () => {
+  const r = await fetch("/desktop/logout", { method: "POST" });
+  if (!r.ok) throw Error("退出失败，请重试");
+  location.reload();
+};
+document.addEventListener("keydown", (e) => {
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    e.key === "," &&
+    !document.querySelector("dialog[open]")
+  ) {
+    e.preventDefault();
+    $("#settings").click();
+  }
+});
+
+input.value = localStorage["draft:"] || "";
+controls();
+window.addEventListener("DOMContentLoaded", init, { once: true });
