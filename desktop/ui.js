@@ -559,7 +559,10 @@ function render(root, turns, animate) {
     let index = 0;
     for (const i of t.items) {
       if (i.type === "userMessage") {
-        const text = i.content.map((c) => c.text || "[图片]").join("\n");
+        const text = i.content
+          .filter((c) => !["skill", "mention"].includes(c.type))
+          .map((c) => c.text ?? "[图片]")
+          .join("\n");
         if (
           text.startsWith("# AGENTS.md") ||
           text.startsWith("<environment_context>")
@@ -1247,7 +1250,138 @@ $("#stop").onclick = async () => {
   schedule(100);
 };
 $("#send").onclick = send;
+function mentionPicker() {
+  const box = el("div", "", "mentionPicker");
+  box.hidden = true;
+  box.id = "mentionOptions";
+  box.setAttribute("role", "listbox");
+  input.setAttribute("aria-controls", box.id);
+  input.setAttribute("aria-autocomplete", "list");
+  document.body.append(box);
+  let request,
+    directory,
+    selected = 0,
+    version = 0;
+  function close() {
+    version++;
+    box.hidden = true;
+    request = null;
+    input.removeAttribute("aria-activedescendant");
+  }
+  function position() {
+    if (box.hidden) return;
+    const r = input.getBoundingClientRect();
+    box.style.left = r.left + "px";
+    box.style.width = r.width + "px";
+    box.style.bottom = innerHeight - r.top + 8 + "px";
+    box.style.maxHeight =
+      Math.min(310, r.top - (window.visualViewport?.offsetTop || 0) - 14) +
+      "px";
+  }
+  function highlight(index) {
+    box.children[selected]?.setAttribute("aria-selected", "false");
+    selected = index;
+    const row = box.children[index];
+    row.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-activedescendant", row.id);
+    row.scrollIntoView({ block: "nearest" });
+  }
+  async function update() {
+    const end = input.selectionStart;
+    const match = input.value
+      .slice(0, end)
+      .match(/(?<![\w.+@-])[@＠]([\w:\u4e00-\u9fff-]*)$/);
+    if (
+      !match ||
+      end !== input.selectionEnd ||
+      document.activeElement !== input
+    )
+      return close();
+    const current = ++version;
+    if (!request || directory !== cwd()) {
+      directory = cwd();
+      request = api("mentions", { cwd: directory });
+    }
+    box.hidden = false;
+    box.textContent = "正在加载技能和插件…";
+    position();
+    try {
+      const items = await request;
+      if (current !== version) return;
+      const q = match[1].toLowerCase();
+      const hits = items
+        .filter((i) => (i.token + " " + i.label).toLowerCase().includes(q))
+        .sort(
+          (a, b) =>
+            Number(b.token.startsWith(q)) - Number(a.token.startsWith(q)),
+        );
+      if (!hits.length) return close();
+      if (!q) {
+        const firstSkill = hits.findIndex((item) => item.kind === "skill");
+        if (firstSkill > 1) hits.splice(1, 0, ...hits.splice(firstSkill, 1));
+      }
+      box.replaceChildren();
+      hits.forEach((item, index) => {
+        const row = btn("", () => {
+          if (current !== version || directory !== cwd()) return close();
+          input.focus();
+          input.setRangeText(
+            "@" + item.token + " ",
+            end - match[0].length,
+            end,
+            "end",
+          );
+          close();
+          input.oninput();
+        });
+        row.id = "mention-" + index;
+        row.tabIndex = -1;
+        row.setAttribute("role", "option");
+        row.onmousedown = (e) => e.preventDefault();
+        row.append(
+          el("span", item.label),
+          el("small", item.description),
+          el("b", item.kind === "skill" ? "技能" : "插件"),
+        );
+        box.append(row);
+      });
+      highlight(0);
+    } catch {
+      if (current === version) {
+        request = null;
+        box.textContent = "技能和插件加载失败，请重新输入 @";
+      }
+    }
+  }
+  input.addEventListener("input", (e) => {
+    if (!e.isComposing) update();
+  });
+  input.addEventListener("compositionend", update);
+  input.addEventListener("click", update);
+  input.addEventListener("blur", close);
+  window.addEventListener("resize", position);
+  window.visualViewport?.addEventListener("resize", position);
+  return (e) => {
+    if (box.hidden) return false;
+    const count = box.children.length;
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (count)
+        highlight((selected + count + (e.key === "ArrowUp" ? -1 : 1)) % count);
+    } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+      if (count) box.children[selected].click();
+      else if (!request) return false;
+    } else {
+      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) close();
+      return false;
+    }
+    e.preventDefault();
+    return true;
+  };
+}
+const handleMention = mentionPicker();
 input.onkeydown = (e) => {
+  if (e.isComposing || e.keyCode === 229 || handleMention(e)) return;
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !mobile()) {
     e.preventDefault();
     send();

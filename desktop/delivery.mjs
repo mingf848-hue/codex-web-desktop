@@ -1,3 +1,4 @@
+import { resolveMentions } from "./mentions.mjs";
 import { createHash, randomUUID } from "node:crypto";
 
 export function writerConflict(e) {
@@ -13,6 +14,7 @@ export function createDelivery({
   opened,
   resume,
   resolveFiles,
+  mentions,
 }) {
   const receipts = new Map();
 
@@ -57,6 +59,7 @@ export function createDelivery({
     { id, cwd, text, images = [], uploads = [], model, effort, targetTurn },
     requestId,
   ) {
+    const references = await resolveMentions(text, () => mentions(cwd));
     const attachments = uploads.length ? await resolveFiles(uploads) : [];
     if (attachments.length) {
       text = [
@@ -80,6 +83,7 @@ export function createDelivery({
       clientUserMessageId: requestId,
       input: [
         { type: "text", text, text_elements: [] },
+        ...references,
         ...attachments
           .filter(
             (a) =>

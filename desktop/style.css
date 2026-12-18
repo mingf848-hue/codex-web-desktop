@@ -1684,3 +1684,46 @@ body .user,
   outline: none;
   touch-action: none;
 }
+
+.mentionPicker {
+  position: fixed;
+  z-index: 100;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 6px 24px #0002;
+  padding: 6px;
+  font-size: 14px;
+}
+.mentionPicker button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+.mentionPicker button[aria-selected="true"],
+.mentionPicker button:hover {
+  background: var(--hover);
+}
+.mentionPicker span,
+.mentionPicker small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mentionPicker small {
+  grid-row: 2;
+  color: var(--muted);
+}
+.mentionPicker b {
+  grid-area: 1/2/3/3;
+  align-self: center;
+  color: var(--muted);
+  font: 12px system-ui;
+}

@@ -1,3 +1,4 @@
+import { mentionCatalog } from "./mentions.mjs";
 import { attachBrowser } from "./browser-session.mjs";
 import { browserCommand } from "./access.mjs";
 import { connector } from "./connector.mjs";
@@ -170,7 +171,10 @@ const uploads = createUploads(
 await uploads.sweep();
 setInterval(() => uploads.sweep(), 60000).unref();
 const updateCLI = createUpdater({ busy: () => active.size > 0 });
+const mentions = async (cwd) =>
+  mentionCatalog(rpc, (await projects()).includes(cwd) ? cwd : home);
 const deliver = createDelivery({
+  mentions,
   rpc,
   projects,
   active,
@@ -360,6 +364,10 @@ async function api(body) {
   }
   if (op === "plugins")
     return installedPlugins(rpc, (await projects()).includes(cwd) ? cwd : home);
+  if (op === "mentions")
+    return [...(await mentions(cwd)).values()].map(
+      ({ input, ...item }) => item,
+    );
   if (op === "skills")
     return (await rpc("skills/list", {})).data.flatMap((d) =>
       d.skills.map((s) => s.name),

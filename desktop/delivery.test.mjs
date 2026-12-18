@@ -11,6 +11,7 @@ function setup(handler, { resume, turn, opened = true } = {}) {
     active,
     opened: new Set(opened ? ["a"] : []),
     resume,
+    mentions: (cwd) => mentionCatalog(handler, cwd),
     projects: async () => ["/home/node"],
     rpc: (method, params) => {
       calls.push(method);
@@ -149,4 +150,61 @@ test("compaction returns an explicit wait result without starting another turn",
   );
   assert.deepEqual(await deliver(body), { id: "a", waitForIdle: true });
   assert.deepEqual(calls, ["turn/steer"]);
+});
+
+import { mentionCatalog } from "./mentions.mjs";
+test("resolve enabled references from the daemon on start and steer", async () => {
+  for (const turn of [undefined, "old"]) {
+    const { deliver, body } = setup(
+      (method, params) => {
+        if (method === "skills/list")
+          return {
+            data: [
+              {
+                skills: [
+                  {
+                    name: "design",
+                    enabled: true,
+                    path: "/skills/design/SKILL.md",
+                  },
+                  { name: "disabled", enabled: false },
+                ],
+              },
+            ],
+          };
+        if (method === "plugin/installed")
+          return {
+            marketplaces: [
+              {
+                plugins: [
+                  {
+                    name: "gmail",
+                    enabled: true,
+                    installed: true,
+                    id: "gmail@market",
+                  },
+                ],
+              },
+            ],
+          };
+        assert.equal(method, turn ? "turn/steer" : "turn/start");
+        assert.deepEqual(params.input.slice(1), [
+          { type: "skill", name: "design", path: "/skills/design/SKILL.md" },
+          { type: "mention", name: "gmail", path: "plugin://gmail@market" },
+        ]);
+        return { turn: { id: turn || "new" } };
+      },
+      { turn },
+    );
+    await deliver({
+      ...body,
+      text: "a@gmail.com 请@design @disabled ＠gmail @gmail @unknown",
+      mentions: [{ path: "/fake" }],
+    });
+  }
+});
+test("email addresses never request a catalog", async () => {
+  const { deliver, body, calls } = setup(() => ({ turn: { id: "new" } }));
+  await deliver({ ...body, text: "test+tag@gmail.com" });
+  assert.deepEqual(calls, ["turn/start"]);
 });

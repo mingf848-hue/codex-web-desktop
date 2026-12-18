@@ -57,6 +57,13 @@ try {
         if (path === "/desktop/api") {
           if (!logged) return route.fulfill({ status: 401 });
           const d = req.postDataJSON();
+          if (d.op === "mentions")
+            return route.fulfill({
+              json: [
+                { token: "gmail", label: "Gmail", kind: "plugin" },
+                { token: "design", label: "design", kind: "skill" },
+              ],
+            });
           if (d.op === "skills" || d.op === "mcp")
             return route.fulfill({ json: ["sample", "other"] });
           if (d.op === "inspectApp")
@@ -145,6 +152,25 @@ try {
     );
     await p.click("#login button");
     await p.waitForFunction(() => document.querySelector("#model").length);
+    if (!live) {
+      const field = p.locator("#input"),
+        choices = p.locator("#mentionOptions");
+      await field.fill("test@gmail.com");
+      assert(await choices.isHidden());
+      await field.fill("请@");
+      await choices.getByText("Gmail").waitFor();
+      await field.press("ArrowDown");
+      await field.press("Enter");
+      assert.equal(await field.inputValue(), "请@design ");
+      await field.pressSequentially("@gm");
+      await choices.getByText("Gmail").click();
+      assert.equal(await field.inputValue(), "请@design @gmail ");
+      await field.fill("＠");
+      await choices.getByText("Gmail").waitFor();
+      await field.press("Escape");
+      assert(await choices.isHidden());
+      await field.fill("");
+    }
     await menu();
     if (!live) {
       await p.waitForFunction(
