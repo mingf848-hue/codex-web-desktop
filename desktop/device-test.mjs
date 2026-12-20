@@ -29,6 +29,7 @@ const ext = resolve("extension");
 const ctx = await chromium.launchPersistentContext("", {
   executablePath: process.env.CHROMIUM_PATH,
   headless: false,
+  deviceScaleFactor: Number(process.env.TEST_DEVICE_SCALE || 1),
   args: [
     "--no-sandbox",
     "--disable-extensions-except=" + ext,
@@ -43,12 +44,12 @@ try {
     b = await ctx.newPage();
   await a.goto(url(one));
   await b.goto(url(two));
-  const panel = await ctx.newPage();
+  let panel = await ctx.newPage();
   panel.setDefaultTimeout(5000);
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.4",
+    "1.0.5",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -56,13 +57,22 @@ try {
     "Codex Web 远程操控",
   );
   const { code } = hub.api({ action: "pair", name: "Office" });
-  async function connect() {
+  async function connect(pairCode = code) {
     await panel.fill("#site", url(server));
-    await panel.fill("#code", code);
+    await panel.fill("#code", pairCode);
     await panel.click("button");
   }
   await connect();
   await panel.getByText(/控制中/).waitFor();
+  const panelURL = panel.url();
+  assert.equal(
+    await panel.evaluate(() => chrome.action.getBadgeText({})),
+    "ON",
+  );
+  assert.equal(await panel.locator("#allow, #deny, #review").count(), 0);
+  await panel.close();
+  if (process.env.TEST_DEVICE_IDLE)
+    await new Promise((resolve) => setTimeout(resolve, 36000));
   const [device] = hub.add(new Map()).values();
   const [ref] = await resolveMentions("请@" + device.token + " 测试", () =>
     hub.add(new Map()),
@@ -98,7 +108,7 @@ try {
   await assert.rejects(cmd(stale), /请重新截图/);
   shot = await snap();
   const button = click(shot.controls[0]);
-  assert.equal(await panel.locator("#allow, #deny, #review").count(), 0);
+
   assert.equal(await a.textContent("button"), "Try");
   await cmd(button);
   assert.equal(await a.textContent("button"), "123");
@@ -148,6 +158,16 @@ try {
   assert.throws(() =>
     validate({ ...click(field), input: "wrong", enter: "yes" }),
   );
+  panel = await ctx.newPage();
+  panel.setDefaultTimeout(5000);
+  await panel.goto(panelURL);
+  await panel.getByText(/自动控制中/).waitFor();
+  assert.equal(
+    await panel.evaluate(() => chrome.action.getBadgeText({})),
+    "ON",
+  );
+  assert.match(await panel.textContent("#last"), /click/);
+  console.log("Closed panel control and reopen passed");
   // Playwright also attaches a debugger. Probe our extension's own session.
   const attached = () =>
     panel.evaluate(async (tabId) => {
@@ -201,6 +221,8 @@ try {
     console.log("Idle release and resume passed");
   }
   await panel.click("#stop");
+  await panel.getByText("已断开", { exact: true }).waitFor();
+  assert.equal(await panel.evaluate(() => chrome.action.getBadgeText({})), "");
   assert(!(await attached()));
   await connect();
   await panel.getByText(/配对码无效/).waitFor();
@@ -209,6 +231,18 @@ try {
     resolveMentions("@" + device.token, () => hub.add(new Map())),
     /已断开/,
   );
+  await connect(hub.api({ action: "pair", name: "Office" }).code);
+  await panel.getByText(/自动控制中/).waitFor();
+  const [remote] = hub.api({});
+  await panel.close();
+  hub.api({ action: "disconnect", id: remote.id });
+  panel = await ctx.newPage();
+  panel.setDefaultTimeout(5000);
+  await panel.goto(panelURL);
+  await panel.locator("#form").waitFor();
+  assert.equal(await panel.evaluate(() => chrome.action.getBadgeText({})), "");
+  assert.equal(hub.api({}).length, 0);
+  console.log("Remote disconnect with panel closed passed");
   console.log(
     "Device pairing, tabs, screenshot, automatic click, typing, scrolling, stale frame and replay passed",
   );

@@ -59,7 +59,7 @@
   </h1>
   <small>独立扩展 · 非官方</small>
   <p id="status">未连接</p>
-  <form id="form">
+  <form id="form" hidden>
     <label
       >可信服务器网址<input
         id="site"
@@ -72,11 +72,16 @@
       连接期间，服务器上的 Codex
       可查看所有普通网页的标题、可见内容和截图，也可切换标签页及滚动。请先关闭敏感页面。连接即允许服务器自动点击、输入、拖动、打开和关闭网页，期间不会逐次询问。仅连接公司允许且你信任的服务器。
     </p>
-    <button>连接并开启自动控制</button>
+    <p>
+      <strong>关窗后仍会保持控制。</strong>图标显示 ON 时，点开扩展即可断开。
+    </p>
+    <button>连接并开启后台控制</button>
   </form>
   <section id="online" hidden>
     <button id="stop">立即断开</button>
-    <small>关闭此窗口也会断开。重新连接需要新配对码。</small>
+    <small
+      >现在可以关闭窗口，后台控制会继续。要停止，请点击上方按钮或在网页版断开设备。</small
+    >
     <p id="last"></p>
   </section>
   <script type="module" src="control.js"></script>

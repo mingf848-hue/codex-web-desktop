@@ -1,17 +1,17 @@
-# Codex Web 远程操控 1.0.4
+# Codex Web 远程操控 1.0.5
 
 用于单人自托管的 Codex Web。电脑仅需访问部署方的 HTTPS 服务器。反向代理须支持 /desktop/device 的 WebSocket 升级。仅在本机开发时使用 localhost 或 127.0.0.1 的 HTTP 服务。Codex 需要能够在服务所在容器运行 Node 命令并访问临时目录。
 
 1. 取得项目源码，打开 chrome://extensions 或 edge://extensions，在组织允许的情况下开启开发者模式，选择“加载已解压的扩展程序”，选中 desktop/extension 目录。若使用单独的扩展包，选择解压后含 manifest.json 的目录。
 2. 在网页版左下角账号菜单打开“浏览器设备”，填写设备名，生成一次性配对码。配对码三分钟有效。
-3. 点击扩展图标，确认服务器地址、授权范围和公司数据处理要求，填入地址及配对码后连接。保持窗口打开。
+3. 点击扩展图标，确认服务器地址、授权范围和公司数据处理要求，填入地址及配对码后连接。使用 Chrome 116 或更新版本的 Chromium 浏览器。配对后可以关闭扩展窗口，图标显示 ON 时仍在后台控制。
 4. 输入 @ 并按设备名搜索，选中后发出指令，例如“列出打开的标签页，切到测试页，截图并点击查询”。设备引用包含本次连接编号。重连后需重新选择。
 5. 配对后自动执行所有支持的浏览器操作，包括点击、拖动、输入、按键、导航和关闭标签页。扩展不再逐次询问。连接前请关闭无关和敏感页面。控制窗口显示最近操作。窗口尺寸、滚动位置或页面加载状态变化时需重新截图。超时或断线后先核对结果再重试。
-6. 关闭控制窗口、点击立即断开，或从网页设备面板断开。服务重启后需要重新配对。
+6. 需要停止时，点开扩展选择“立即断开”，或在网页版设备面板断开。退出浏览器、重载扩展、网络断线或服务重启后，需要重新配对。
 
 ## 连续操作
 
-1.0.4 在同一标签页连续操作时会复用调试连接，首次附加仍等待 400 毫秒以稳定视口。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
+1.0.5 在同一标签页连续操作时会复用调试连接，首次附加仍等待 400 毫秒以稳定视口。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
 
 对普通网页优先使用 `{"action":"snapshot","tab":123,"light":true}`。返回可见控件、坐标和 frame，不传图片。需要识别画布或核对布局时省略 light 获取截图。
 
@@ -28,7 +28,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.4.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.5.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。
