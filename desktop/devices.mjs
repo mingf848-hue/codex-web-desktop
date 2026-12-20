@@ -46,6 +46,8 @@ export function deviceHub(server) {
     });
     function run(cmd) {
       validate(cmd);
+      if (cmd.action === "flow" && !device.flow)
+        throw Error("请更新浏览器扩展到 1.0.6");
       if (pending || ws.readyState !== 1) throw Error("设备忙或已断开");
       return new Promise((resolve, reject) => {
         const id = randomUUID();
@@ -64,7 +66,7 @@ export function deviceHub(server) {
             return ws.close(4001, "invalid code");
           codes.delete(msg.code);
           const id = randomBytes(6).toString("hex");
-          device = { id, name: code.name, run, ws };
+          device = { id, name: code.name, run, ws, flow: msg.flow === true };
           const dir = await mkdtemp("/tmp/codex-web-device-");
           if (ws.readyState !== 1) return await rm(dir, { recursive: true });
           device.dir = dir;
@@ -142,7 +144,7 @@ export function deviceHub(server) {
       }));
     },
     add(items) {
-      for (const { id, name, dir } of devices.values()) {
+      for (const { id, name, dir, flow } of devices.values()) {
         const token = "device-" + id;
         const text = [
           "<browser_device>已选浏览器设备 " +
@@ -152,11 +154,17 @@ export function deviceHub(server) {
             JSON.stringify(cli) +
             " " +
             dir +
-            "/bridge '<JSON>'，先执行 " +
+            "/bridge '<JSON>'。使用已有标签页时先执行 " +
             '{"action":"tabs"}' +
             " 获取 tab 数字编号。",
+          ...(flow
+            ? [
+                '优先把已知的同站非敏感动作合成一条命令，如 {"action":"flow","url":"https://www.google.com/","steps":[{"action":"input","label":"搜索","text":"关键词","enter":true},{"action":"click","label":"新闻"}]}。已有标签页用 tab 和 origin 代替 url。最多 6 步，按可见控件全名唯一匹配，支持 click、input 和 wait。最后一步 wait 返回控件。遇到不确定结果请先检查，不要整组重试。敏感操作须单独确认。',
+              ]
+            : []),
+          "优先用 snapshot 加 light:true 获取控件，只有需要视觉判断时才取完整截图。",
           '命令 {"action":"snapshot","tab":123} 返回可见控件及图片路径，用 view_image 查看。每次交互使用最新截图的 frame 和 CSS 像素坐标。',
-          '示例 {"action":"click","tab":123,"frame":"...","x":100,"y":120}。move 同上，drag 再加 toX,toY，scroll 再加 dy。type 用 text，key 用 key (Enter/Tab 等)，两者需 tab 和 frame。每次操作后重新截图。switch/back/forward/reload/close 需要 tab，navigate 需要 tab 和 url，open 只需 url。</browser_device>',
+          '示例 {"action":"click","tab":123,"frame":"...","x":100,"y":120}。move 同上，drag 再加 toX,toY，scroll 再加 dy。type 用 text，key 用 key (Enter/Tab 等)，两者需 tab 和 frame。单步操作后按需刷新控件。switch/back/forward/reload/close 需要 tab，navigate 需要 tab 和 url，open 只需 url。</browser_device>',
         ].join("\n");
         items.set(token, {
           token,

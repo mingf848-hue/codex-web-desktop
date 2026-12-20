@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.5
+# Codex Web 远程操控 1.0.6
 
 用于单人自托管的 Codex Web。电脑仅需访问部署方的 HTTPS 服务器。反向代理须支持 /desktop/device 的 WebSocket 升级。仅在本机开发时使用 localhost 或 127.0.0.1 的 HTTP 服务。Codex 需要能够在服务所在容器运行 Node 命令并访问临时目录。
 
@@ -11,11 +11,30 @@
 
 ## 连续操作
 
-1.0.5 在同一标签页连续操作时会复用调试连接，首次附加仍等待 400 毫秒以稳定视口。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
+1.0.6 在同一标签页连续操作时复用调试连接，首次附加时检测视口尺寸是否稳定。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
 
 对普通网页优先使用 `{"action":"snapshot","tab":123,"light":true}`。返回可见控件、坐标和 frame，不传图片。需要识别画布或核对布局时省略 light 获取截图。
 
 对带有 editable 标记的输入框，可以使用 `{"action":"click","tab":123,"frame":"fast-…","x":320,"y":200,"input":"今日科技新闻","enter":true}`。从最新的控件列表取坐标和 frame。默认只点击并插入文字，明确需要回车时才加 enter。页面替换了输入框或焦点发生变化时停止后续操作。若文字已插入，先核对页面再继续。
+
+### 同站连续操作
+
+升级服务端和扩展后，重新配对并在对话中选择设备。旧版扩展仍支持原有单步命令。对步骤明确的普通浏览任务，可以用一次 flow 指令在浏览器内执行 1 至 6 步。例如在活动标签页内提交搜索、等“新闻”出现后点击，再等“最新”出现。
+
+```json
+{
+  "action": "flow",
+  "tab": 123,
+  "origin": "https://example.org",
+  "steps": [
+    {"action":"input","label":"搜索","text":"科技","enter":true},
+    {"action":"click","label":"新闻"},
+    {"action":"wait","label":"最新"}
+  ]
+}
+```
+
+新开页面时用 url 替换 tab 和 origin。每一步按可见控件名称精确匹配。控件重复、超时、目标被替换、切换到其他标签页或跳到其他来源时停止，返回已完成步数。最后一步用 wait 可以直接取得更新后的控件。执行结果不确定时先检查页面，避免重复提交。付款、发送消息等敏感操作请留给用户单独确认。
 
 ## 授权范围与数据
 
@@ -28,7 +47,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.5.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.6.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

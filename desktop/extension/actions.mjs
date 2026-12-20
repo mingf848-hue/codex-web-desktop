@@ -1,5 +1,6 @@
 export const actions = [
   "tabs",
+  "flow",
   "open",
   "switch",
   "back",
@@ -19,6 +20,7 @@ export function validate(c) {
   if (!c || !actions.includes(c.action)) throw Error("未知操作");
   if (
     !["tabs", "open"].includes(c.action) &&
+    !(c.action === "flow" && c.tab === undefined) &&
     !(Number.isSafeInteger(c.tab) && c.tab > 0)
   )
     throw Error("请选择标签页");
@@ -90,6 +92,47 @@ export function validate(c) {
       (c.enter !== undefined && typeof c.enter !== "boolean")
     )
       throw Error("连续输入参数无效");
+  }
+  if (c.action === "flow") {
+    if (c.tab === undefined) {
+      validate({ action: "open", url: c.url });
+      if (c.origin !== undefined) throw Error("新标签页请只提供网址");
+    } else {
+      if (
+        typeof c.origin !== "string" ||
+        new URL(c.origin).origin !== c.origin ||
+        !/^https?:/.test(c.origin) ||
+        c.url !== undefined
+      )
+        throw Error("请指定标签页的准确来源");
+    }
+    if (!Array.isArray(c.steps) || !c.steps.length || c.steps.length > 6)
+      throw Error("连续操作需要 1 至 6 步");
+    for (const s of c.steps) {
+      if (
+        !s ||
+        !["click", "wait", "input"].includes(s.action) ||
+        typeof s.label !== "string" ||
+        !s.label.trim() ||
+        s.label.length > 95 ||
+        Object.keys(s).some(
+          (key) => !["action", "label", "text", "enter"].includes(key),
+        )
+      )
+        throw Error("连续操作只支持按名称点击、输入和等待");
+      if (s.action === "input") {
+        if (
+          typeof s.text !== "string" ||
+          !s.text.length ||
+          s.text.length > 1024 ||
+          (s.enter !== undefined && typeof s.enter !== "boolean")
+        )
+          throw Error("连续输入参数无效");
+      } else if (s.text !== undefined || s.enter !== undefined)
+        throw Error("无需输入参数");
+    }
+    if (new TextEncoder().encode(JSON.stringify(c)).length > 30000)
+      throw Error("连续操作过长");
   }
   return c;
 }

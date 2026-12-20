@@ -12,6 +12,13 @@ import { actions, validate } from "./extension/actions.mjs";
 const site = () =>
   createServer((req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (req.url === "/search")
+      return res.end(
+        '<form action="/results"><input name="q" aria-label="搜索"></form>',
+      );
+    if (req.url.startsWith("/results?"))
+      return res.end('<a href="/news">新闻</a>');
+    if (req.url === "/news") return res.end("<button>已显示</button>");
     res.end(
       '<title>Demo</title><button onclick="this.textContent=123">Try</button><input onkeydown="document.title=event.key"><div style="height:3000px"></div>',
     );
@@ -49,7 +56,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.5",
+    "1.0.6",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -93,6 +100,79 @@ try {
   assert.equal(tabs.length, 2);
   const tab = tabs.find((t) => t.origin === url(one)).tab;
   await cmd({ action: "switch", tab });
+  const searchPage = `<input aria-label="搜索" onkeydown="if(event.key==='Enter')setTimeout(()=>document.querySelector('button').hidden=false,75)">
+  <button hidden onclick="document.querySelector('output').textContent=document.querySelector('input').value;this.textContent='已显示'">新闻</button><output></output>`;
+  const steps = [
+    { action: "input", label: "搜索", text: "今日科技新闻", enter: true },
+    { action: "click", label: "新闻" },
+    { action: "wait", label: "已显示" },
+  ];
+  const timings = [];
+  for (let i = 0; i < 4; i++) {
+    await a.setContent(searchPage);
+    const start = performance.now();
+    const result = await cmd({ action: "flow", tab, origin: url(one), steps });
+    assert.equal(result.completed, 3);
+    assert(result.controls.some((e) => e.label === "已显示"));
+    timings.push(Math.round(performance.now() - start));
+    assert.equal(await a.textContent("output"), "今日科技新闻");
+  }
+  console.log("Search, wait, click news, verify (ms): cold then warm", timings);
+  assert(ref.text.includes('"action":"flow"'));
+  await a.setContent(
+    '<button onclick="this.textContent=123">同名</button><button>同名</button>',
+  );
+  const sequence = {
+    action: "flow",
+    tab,
+    origin: url(one),
+    steps: [{ action: "click", label: "同名" }],
+  };
+  await assert.rejects(cmd(sequence), /同名控件不唯一/);
+  assert.equal(await a.locator("button").first().textContent(), "同名");
+  await assert.rejects(
+    cmd({ ...sequence, origin: url(two) }),
+    /网站来源已改变/,
+  );
+  assert.throws(() =>
+    validate({ ...sequence, steps: Array(7).fill(sequence.steps[0]) }),
+  );
+  assert.throws(() =>
+    validate({ ...sequence, steps: [{ action: "eval", label: "demo" }] }),
+  );
+  await a.setContent(
+    '<button onclick="this.textContent=123">开始</button><button>重复</button><button>重复</button>',
+  );
+  await assert.rejects(
+    cmd({
+      ...sequence,
+      steps: [
+        { action: "click", label: "开始" },
+        { action: "click", label: "重复" },
+      ],
+    }),
+    /已完成 1 步/,
+  );
+  assert.equal(await a.locator("button").first().textContent(), "123");
+  await a.goto(url(one) + "/search");
+  const nav = await cmd({ ...sequence, steps });
+  assert.equal(nav.completed, 3);
+  assert.equal(a.url(), url(one) + "/news");
+  await a.setContent('<a href="' + url(two) + '">外站</a>');
+  await assert.rejects(
+    cmd({
+      ...sequence,
+      steps: [
+        { action: "click", label: "外站" },
+        { action: "click", label: "Try" },
+      ],
+    }),
+    /网站来源已改变/,
+  );
+  await a.waitForURL(url(two) + "/");
+  assert.equal(await a.textContent("button"), "Try");
+  console.log("Same-origin navigation and cross-origin stop passed");
+  await a.goto(url(one));
   const snap = () => cmd({ action: "snapshot", tab });
   let shot = await snap();
   assert.equal((await readFile(shot.file))[0], 255);
@@ -189,7 +269,15 @@ try {
     dy: 350,
   });
   await a.waitForFunction(() => scrollY === 350, null, { timeout: 3000 });
-  const opened = await cmd({ action: "open", url: url(two) + "/new" });
+  const opened = await cmd({
+    action: "flow",
+    url: url(two) + "/new",
+    steps: [
+      { action: "click", label: "Try" },
+      { action: "wait", label: "123" },
+    ],
+  });
+  assert.equal(opened.completed, 2);
   assert(!(await attached()));
   await cmd({ action: "close", tab: opened.tab });
   assert.equal((await cmd({ action: "tabs" })).length, 2);
@@ -197,6 +285,7 @@ try {
     assert.equal(
       validate({
         action,
+        ...(action === "flow" ? { origin: url(one), steps } : {}),
         tab,
         x: 1,
         y: 1,
@@ -205,7 +294,7 @@ try {
         frame: "x",
         text: "a",
         key: "Enter",
-        url: url(one),
+        ...(action === "flow" ? {} : { url: url(one) }),
       }).action,
       action,
     );

@@ -82,7 +82,11 @@ chrome.debugger.onDetach.addListener((source) => {
   }
 });
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
-  if (target?.tabId === id && change.url && !eligible(tab)) {
+  if (
+    target?.tabId === id &&
+    change.url &&
+    !eligible({ url: change.url, incognito: tab.incognito })
+  ) {
     frame = null;
     release();
   }
@@ -118,7 +122,7 @@ function connect(site, code) {
   status("正在配对…");
   s.onopen = () => {
     if (s !== ws) return;
-    s.send(JSON.stringify({ code }));
+    s.send(JSON.stringify({ code, flow: true }));
     code = "";
   };
   s.onclose = (e) => {
@@ -157,6 +161,7 @@ function inspect(listControls) {
   const controls = [];
   if (listControls) {
     globalThis.visibleEditors = new WeakSet();
+    globalThis.visibleControls = new Map();
     for (const el of document.querySelectorAll(
       'a,button,input,textarea,select,[role="button"],[contenteditable]',
     )) {
@@ -181,6 +186,7 @@ function inspect(listControls) {
         ) ||
           el.isContentEditable);
       if (editable) globalThis.visibleEditors.add(el);
+      globalThis.visibleControls.set(x + "," + y, el);
       controls.push({
         x,
         y,
@@ -204,6 +210,7 @@ function inspect(listControls) {
     scrollX,
     scrollY,
     controls,
+    truncated: controls.length >= 150,
     password: !!document.querySelector("input[type=password]:focus"),
   };
 }
@@ -232,7 +239,115 @@ function editorAt(x, y, focused) {
     document.activeElement === editor && globalThis.pendingEditor === editor
   );
 }
-async function execute(c, session) {
+// Run a bounded sequence in the browser. Only observations may be retried.
+// Re-resolve every target from the visible page and stop at origin changes.
+async function flow(c, session) {
+  const origin = c.origin || new URL(c.url).origin;
+  let tab = c.tab,
+    completed = 0,
+    phase = "等待目标";
+  if (!tab) ({ tab } = await execute({ action: "open", url: c.url }, session));
+  const deadline = Date.now() + 18000;
+  try {
+    for (const step of c.steps) {
+      const end = Math.min(deadline, Date.now() + 4000);
+      phase = "等待目标";
+      let hit, info;
+      while (!hit) {
+        if (session !== ws) throw Error("连接已断开");
+        if (Date.now() >= end) throw Error("等待控件超时");
+        const t = await chrome.tabs.get(tab);
+        if (!t.active) throw Error("当前标签页已切换");
+        const current = t.pendingUrl || t.url;
+        if (
+          current &&
+          current !== "about:blank" &&
+          new URL(current).origin !== origin
+        )
+          throw Error("网站来源已改变");
+        if (!t.pendingUrl && eligible(t)) {
+          try {
+            info = await execute(
+              { action: "snapshot", tab, light: true },
+              session,
+              origin,
+            );
+          } catch (e) {
+            if (
+              !/页面已变化|Cannot find context|Cannot find frame|context was destroyed|目标不可用/.test(
+                e.message,
+              )
+            )
+              throw e;
+            info = null;
+          }
+          if (info) {
+            if (info.truncated) throw Error("可见控件过多，请分步操作");
+            const matches = info.controls.filter(
+              (el) =>
+                el.label === step.label.trim() &&
+                (step.action !== "input" || el.editable),
+            );
+            if (matches.length > 1) throw Error("同名控件不唯一");
+            hit = matches[0];
+          }
+        }
+        if (!hit) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (step.action !== "wait") {
+        phase = "操作结果需核对";
+        const click = {
+          action: "click",
+          tab,
+          frame: info.frame,
+          x: hit.x,
+          y: hit.y,
+        };
+        if (step.action === "input")
+          Object.assign(click, { input: step.text, enter: step.enter });
+        await execute(validate(click), session, origin);
+      }
+      completed++;
+      if (step.action === "wait" && completed === c.steps.length)
+        return { tab, completed, ...info };
+    }
+    return { tab, completed };
+  } catch (e) {
+    throw Error(
+      "标签页 " +
+        tab +
+        " 已完成 " +
+        completed +
+        " 步，第 " +
+        (completed + 1) +
+        " 步停止（" +
+        phase +
+        "），" +
+        e.message +
+        "。请检查现状，不要重放整组操作。",
+    );
+  }
+}
+
+async function settleViewport(run) {
+  // Wait for Chrome's debugger bar to finish resizing, not a fixed sleep.
+  const until = performance.now() + 450;
+  let previous,
+    stable = 0;
+  do {
+    const { cssLayoutViewport: v } = await run("Page.getLayoutMetrics");
+    const size = v.clientWidth + "x" + v.clientHeight;
+    stable = size === previous ? stable + 1 : 0;
+    if (stable >= 3) return;
+    previous = size;
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  } while (performance.now() < until);
+  throw Error("窗口尺寸尚未稳定，请重新截图");
+}
+
+async function execute(c, session, expectedOrigin) {
+  if (c.action === "flow") return flow(c, session);
+
   const a = c.action;
   const check = () => {
     if (ws !== session || ws.readyState !== 1) throw Error("连接失效");
@@ -259,6 +374,8 @@ async function execute(c, session) {
   }
   const t = await chrome.tabs.get(c.tab);
   if (!eligible(t)) throw Error("目标不可用");
+  if (expectedOrigin && (!t.active || new URL(t.url).origin !== expectedOrigin))
+    throw Error("操作目标已改变");
   if (
     c.frame &&
     (!frame ||
@@ -275,7 +392,12 @@ async function execute(c, session) {
     await release();
   const current = await chrome.tabs.get(c.tab);
   check();
-  if (!eligible(current) || current.url !== t.url) throw Error("页面已变化");
+  if (
+    (expectedOrigin && !current.active) ||
+    !eligible(current) ||
+    current.url !== t.url
+  )
+    throw Error("页面已变化");
   const prev = frame;
   frame = null;
   if (a === "switch") {
@@ -315,7 +437,7 @@ async function execute(c, session) {
   try {
     // Chrome's debugger infobar can resize the viewport during attachment.
     // Let it settle before sampling or checking CSS coordinates.
-    if (fresh) await new Promise((resolve) => setTimeout(resolve, 400));
+    if (fresh) await settleViewport(run);
     const {
       frameTree: { frame: page },
     } = await run("Page.getFrameTree");
@@ -376,6 +498,17 @@ async function execute(c, session) {
       }
       if (image?.length > 7500000) throw Error("截图过大");
       check();
+      if (expectedOrigin) {
+        const current = await chrome.tabs.get(t.id);
+        const tree = await run("Page.getFrameTree");
+        if (
+          !current.active ||
+          current.pendingUrl ||
+          current.url !== t.url ||
+          tree.frameTree.frame.loaderId !== page.loaderId
+        )
+          throw Error("页面已变化");
+      }
       frame = {
         captured: Date.now(),
         id: "fast-" + crypto.randomUUID(),
@@ -404,6 +537,7 @@ async function execute(c, session) {
           type,
           key,
           code,
+          ...(code === "Enter" && type === "keyDown" ? { text: "\r" } : {}),
           windowsVirtualKeyCode: {
             Enter: 13,
             Tab: 9,
@@ -459,6 +593,23 @@ async function execute(c, session) {
         }
       } else {
         await mouse("mouseMoved");
+        if (expectedOrigin) {
+          const { result } = await run("Runtime.evaluate", {
+            expression:
+              "globalThis.visibleControls?.get('" +
+              x +
+              "," +
+              y +
+              "')?.contains(document.elementFromPoint(" +
+              x +
+              "," +
+              y +
+              "))",
+            contextId: executionContextId,
+            returnByValue: true,
+          });
+          if (result.value !== true) throw Error("目标控件已移动或被替换");
+        }
         if (c.input !== undefined) {
           if (!prev.editors.some((el) => el.x === x && el.y === y))
             throw Error("目标不是可编辑控件");
