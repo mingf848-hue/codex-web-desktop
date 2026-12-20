@@ -553,6 +553,22 @@ function schedule(ms) {
   pollTimer = setTimeout(poll, ms);
 }
 
+// Rewrite only Markdown links to generated files before sanitizing the HTML.
+function answerMarkdown(text) {
+  return marked.parse(text, {
+    walkTokens(token) {
+      const prefix = "sandbox:/mnt/data/";
+      if (token.type !== "link" || !token.href.startsWith(prefix)) return;
+      try {
+        const name = decodeURIComponent(token.href.slice(prefix.length));
+        if (name && !name.startsWith(".") && !/[\/\\\x00-\x1f\x7f]/.test(name))
+          token.href = "/desktop/download?name=" + encodeURIComponent(name);
+      } catch {
+        // Leave malformed URLs to DOMPurify.
+      }
+    },
+  });
+}
 function render(root, turns, animate) {
   root.replaceChildren();
   for (const t of turns) {
@@ -579,7 +595,7 @@ function render(root, turns, animate) {
       } else if (i.type === "agentMessage") {
         const a = el("div", "", "answer");
         a.dataset.item = i.id;
-        a.innerHTML = DOMPurify.sanitize(marked.parse(i.text || ""), {
+        a.innerHTML = DOMPurify.sanitize(answerMarkdown(i.text || ""), {
           ALLOWED_TAGS:
             "p br h1 h2 h3 h4 h5 h6 pre code a ul ol li strong em table tr td th tbody thead hr blockquote del".split(
               " ",

@@ -1,3 +1,4 @@
+import { download } from "./downloads.mjs";
 import { deviceHub } from "./devices.mjs";
 import { mentionCatalog } from "./mentions.mjs";
 import { attachBrowser } from "./browser-session.mjs";
@@ -444,6 +445,8 @@ const server = http
         return res.end();
       }
       const route = req.url.slice(8);
+      if (req.method === "GET" && route.startsWith("/download?"))
+        return await download(req, res, authorized);
       if (
         /^\/novnc\/(core|vendor)\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.js$/.test(
           route,

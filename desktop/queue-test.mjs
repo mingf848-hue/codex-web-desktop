@@ -228,6 +228,28 @@ try {
     }
   });
   await p.goto(base);
+  const links = await p.evaluate(() => {
+    const root = document.createElement("div");
+    render(root, [
+      {
+        items: [
+          {
+            id: "test",
+            type: "agentMessage",
+            text: "[下载](sandbox:/mnt/data/Codex-Browser-1.0.1.zip) [中文](sandbox:/mnt/data/测试%20包.zip) [源码](https://github.com/) [无效](sandbox:/mnt/data/../secret) [危险](javascript:alert)",
+          },
+        ],
+      },
+    ]);
+    return [...root.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  });
+  assert.deepEqual(links, [
+    "/desktop/download?name=Codex-Browser-1.0.1.zip",
+    "/desktop/download?name=" + encodeURIComponent("测试 包.zip"),
+    "https://github.com/",
+    null,
+    null,
+  ]);
   const pick = async (button, label) => {
     await p.click(button);
     await p
