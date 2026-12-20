@@ -2,7 +2,6 @@ import { validate } from "./actions.mjs";
 const $ = (s) => document.getElementById(s);
 let ws,
   target,
-  cancel,
   frame,
   server,
   busy = false;
@@ -21,7 +20,6 @@ function eligible(t) {
   );
 }
 function stop() {
-  cancel?.();
   frame = null;
   ws?.close();
   ws = null;
@@ -68,7 +66,7 @@ $("form").onsubmit = (e) => {
     if (s !== ws) return;
     const { ready, name, id, cmd } = JSON.parse(e.data);
     if (ready) {
-      status("● 控制中 · " + name + "\n" + server);
+      status("● 自动控制中 · " + name + "\n" + server);
       chrome.action.setBadgeText({ text: "ON" });
       return;
     }
@@ -84,43 +82,6 @@ $("form").onsubmit = (e) => {
     }
   };
 };
-function approve(cmd, t, session) {
-  if (session !== ws) throw Error("已断开");
-  $("details").textContent = [
-    t?.title,
-    t?.url,
-    JSON.stringify({ ...cmd, frame: undefined }, null, 2),
-  ]
-    .filter(Boolean)
-    .join("\n");
-  $("review").hidden = false;
-  $("preview").hidden = !cmd.frame;
-  if (cmd.frame) {
-    const preview = $("preview");
-    preview.src = "data:image/jpeg;base64," + frame.image;
-    $("point").hidden = cmd.x === undefined;
-    if (cmd.x !== undefined) {
-      $("point").style.left = (100 * cmd.x) / frame.width + "%";
-      $("point").style.top = (100 * cmd.y) / frame.height + "%";
-    }
-  } else $("point").hidden = true;
-  chrome.windows
-    .getCurrent()
-    .then((w) => chrome.windows.update(w.id, { focused: true }));
-  return new Promise((resolve, reject) => {
-    const done = (ok) => {
-      $("review").hidden = true;
-      $("details").textContent = "";
-      $("preview").removeAttribute("src");
-      cancel = null;
-      if (ok) resolve();
-      else reject(Error("本机已拒绝"));
-    };
-    cancel = () => done(false);
-    $("allow").onclick = () => done(true);
-    $("deny").onclick = cancel;
-  });
-}
 // Only this fixed inspection function runs in a fresh isolated world.
 function inspect() {
   const controls = [];
@@ -171,18 +132,15 @@ async function execute(c, session) {
   };
   $("last").textContent = "最近操作 · " + a + " " + (c.tab || "");
   if (a === "tabs")
-    return (await chrome.tabs.query({}))
-      .filter(eligible)
-      .map((t) => ({
-        tab: t.id,
-        title: t.title,
-        origin: new URL(t.url).origin,
-        active: t.active,
-      }));
+    return (await chrome.tabs.query({})).filter(eligible).map((t) => ({
+      tab: t.id,
+      title: t.title,
+      origin: new URL(t.url).origin,
+      active: t.active,
+    }));
   if (a === "open") {
     frame = null;
     if (!eligible({ url: c.url })) throw Error("目标不可用");
-    await approve(c, null, session);
     check();
     return { tab: (await chrome.tabs.create({ url: c.url })).id };
   }
@@ -197,8 +155,6 @@ async function execute(c, session) {
       Date.now() - frame.captured > 120000)
   )
     throw Error("截图失效");
-  if (!["snapshot", "switch", "move", "scroll"].includes(a))
-    await approve(c, t, session);
   const current = await chrome.tabs.get(c.tab);
   check();
   if (!eligible(current) || current.url !== t.url) throw Error("页面已变化");
@@ -234,6 +190,9 @@ async function execute(c, session) {
     return chrome.debugger.sendCommand(dest, method, params);
   };
   try {
+    // Chrome's debugger infobar can resize the viewport during attachment.
+    // Let it settle before sampling or checking CSS coordinates.
+    await new Promise((resolve) => setTimeout(resolve, 400));
     const {
       frameTree: { frame: page },
     } = await run("Page.getFrameTree");
@@ -281,13 +240,11 @@ async function execute(c, session) {
         tab: t.id,
         url: t.url,
         stamp,
-        image,
-        width,
-        height,
       };
       return { ...info, frame: frame.id, image };
     }
-    if (!prev || prev.stamp !== stamp) throw Error("请重新截图");
+    if (!prev || prev.stamp !== stamp)
+      throw Error("页面加载、窗口尺寸或滚动位置已变，未执行操作，请重新截图");
     if (info.password) throw Error("请在本机完成密码输入");
     if (a === "type") await run("Input.insertText", { text: c.text });
     else if (a === "key") {

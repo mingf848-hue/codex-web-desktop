@@ -48,7 +48,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.1",
+    "1.0.2",
   );
   const { code } = hub.api({ action: "pair", name: "Office" });
   async function connect() {
@@ -66,13 +66,12 @@ try {
   const socket = device.input.text.match(
     /\/tmp\/codex-web-device-[\w-]+\/bridge/,
   )[0];
-  const cmd = async (c, approve) => {
+  const cmd = async (c) => {
     const res = promisify(execFile)(
       process.execPath,
       ["device-command.mjs", socket, JSON.stringify(c)],
       { timeout: 9000 },
     );
-    if (approve) await Promise.race([panel.click(approve), res]);
     return JSON.parse((await res).stdout);
   };
   const tabs = await cmd({ action: "tabs" });
@@ -89,16 +88,20 @@ try {
     tab,
     frame: shot.frame,
   });
+  const stale = click(shot.controls[0]);
+  await a.setViewportSize({ width: 900, height: 650 });
+  await assert.rejects(cmd(stale), /请重新截图/);
+  shot = await snap();
   const button = click(shot.controls[0]);
-  await assert.rejects(cmd(button, "#deny"), /本机已拒绝/);
+  assert.equal(await panel.locator("#allow, #deny, #review").count(), 0);
   assert.equal(await a.textContent("button"), "Try");
-  await cmd(button, "#allow");
+  await cmd(button);
   assert.equal(await a.textContent("button"), "123");
   await assert.rejects(cmd(button), /截图失效/);
   shot = await snap();
-  await cmd(click(shot.controls[1]), "#allow");
+  await cmd(click(shot.controls[1]));
   shot = await snap();
-  await cmd({ action: "type", tab, frame: shot.frame, text: "测试" }, "#allow");
+  await cmd({ action: "type", tab, frame: shot.frame, text: "测试" });
   assert.equal(await a.inputValue("input"), "测试");
   assert.equal(await b.inputValue("input"), "");
   shot = await snap();
@@ -111,11 +114,8 @@ try {
     dy: 350,
   });
   await a.waitForFunction(() => scrollY > 0, null, { timeout: 3000 });
-  const opened = await cmd(
-    { action: "open", url: url(two) + "/new" },
-    "#allow",
-  );
-  await cmd({ action: "close", tab: opened.tab }, "#allow");
+  const opened = await cmd({ action: "open", url: url(two) + "/new" });
+  await cmd({ action: "close", tab: opened.tab });
   assert.equal((await cmd({ action: "tabs" })).length, 2);
   for (const action of actions)
     assert.equal(
@@ -144,7 +144,7 @@ try {
     /已断开/,
   );
   console.log(
-    "Device pairing, tabs, screenshot, approval, click, typing, scrolling, stale frame and replay passed",
+    "Device pairing, tabs, screenshot, automatic click, typing, scrolling, stale frame and replay passed",
   );
 } finally {
   await ctx.close();

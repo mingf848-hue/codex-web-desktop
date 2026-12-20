@@ -1,4 +1,4 @@
-# Codex 浏览器助手 1.0.1
+# Codex 浏览器助手 1.0.2
 
 用于单人自托管的 Codex Web。电脑仅需访问部署方的 HTTPS 服务器。反向代理须支持 /desktop/device 的 WebSocket 升级。仅在本机开发时使用 localhost 或 127.0.0.1 的 HTTP 服务。Codex 需要能够在服务所在容器运行 Node 命令并访问临时目录。
 
@@ -6,7 +6,7 @@
 2. 在网页版左下角账号菜单打开“浏览器设备”，填写设备名，生成一次性配对码。配对码三分钟有效。
 3. 点击扩展图标，确认服务器地址、授权范围和公司数据处理要求，填入地址及配对码后连接。保持窗口打开。
 4. 输入 @ 并按设备名搜索，选中后发出指令，例如“列出打开的标签页，切到测试页，截图并点击查询”。设备引用包含本次连接编号。重连后需重新选择。
-5. 控制窗口会显示最近操作。点击、拖动、输入、按键、打开、导航、刷新及关闭页面需在本机核对后确认。点位以红圈标示。页面发生变化时请拒绝，要求重新截图。超时或断线后先核对结果再重试。
+5. 配对后自动执行所有支持的浏览器操作，包括点击、拖动、输入、按键、导航和关闭标签页。扩展不再逐次询问。连接前请关闭无关和敏感页面。控制窗口显示最近操作。窗口尺寸、滚动位置或页面加载状态变化时需重新截图。超时或断线后先核对结果再重试。
 6. 关闭控制窗口、点击立即断开，或从网页设备面板断开。服务重启后需要重新配对。
 
 ## 授权范围与数据
@@ -20,7 +20,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../codex-browser-1.0.1.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../codex-browser-1.0.2.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

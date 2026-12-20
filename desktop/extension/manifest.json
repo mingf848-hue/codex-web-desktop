@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Codex 浏览器助手",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "将当前浏览器授权给自托管的 Codex 网页。关闭控制窗口即可停止。",
   "permissions": [
     "debugger",
