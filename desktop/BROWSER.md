@@ -1,4 +1,4 @@
-# Codex 浏览器助手 1.0.3
+# Codex Web 远程操控 1.0.4
 
 用于单人自托管的 Codex Web。电脑仅需访问部署方的 HTTPS 服务器。反向代理须支持 /desktop/device 的 WebSocket 升级。仅在本机开发时使用 localhost 或 127.0.0.1 的 HTTP 服务。Codex 需要能够在服务所在容器运行 Node 命令并访问临时目录。
 
@@ -11,7 +11,7 @@
 
 ## 连续操作
 
-1.0.3 在同一标签页连续操作时会复用调试连接，首次附加仍等待 400 毫秒以稳定视口。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
+1.0.4 在同一标签页连续操作时会复用调试连接，首次附加仍等待 400 毫秒以稳定视口。切到其他操作目标、断开或空闲约 30 秒后释放。调试提示在连接期间可能保持显示。
 
 对普通网页优先使用 `{"action":"snapshot","tab":123,"light":true}`。返回可见控件、坐标和 frame，不传图片。需要识别画布或核对布局时省略 light 获取截图。
 
@@ -28,7 +28,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../codex-browser-1.0.3.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.4.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

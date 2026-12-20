@@ -48,7 +48,12 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.3",
+    "1.0.4",
+  );
+  assert.equal(await panel.title(), "Codex Web 远程操控");
+  assert.equal(
+    await panel.evaluate(() => chrome.runtime.getManifest().name),
+    "Codex Web 远程操控",
   );
   const { code } = hub.api({ action: "pair", name: "Office" });
   async function connect() {

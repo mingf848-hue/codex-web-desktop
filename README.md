@@ -81,4 +81,4 @@ node queue-test.mjs
 
 ## 连接电脑浏览器
 
-[安装 Codex 浏览器助手并配对](desktop/BROWSER.md)。支持跨标签页截图、可见控件识别、坐标点击和输入。
+[安装 Codex Web 远程操控并配对](desktop/BROWSER.md)。支持跨标签页截图、可见控件识别、坐标点击和输入。
