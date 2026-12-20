@@ -560,7 +560,11 @@ function render(root, turns, animate) {
     for (const i of t.items) {
       if (i.type === "userMessage") {
         const text = i.content
-          .filter((c) => !["skill", "mention"].includes(c.type))
+          .filter(
+            (c) =>
+              !["skill", "mention"].includes(c.type) &&
+              !c.text?.startsWith("<browser_device>"),
+          )
           .map((c) => c.text ?? "[图片]")
           .join("\n");
         if (
@@ -626,7 +630,10 @@ function render(root, turns, animate) {
       ) {
         root.append(
           btn("放回输入框", () => {
-            const text = message.content.map((c) => c.text).join("\n");
+            const text = message.content
+              .filter((c) => !c.text?.startsWith("<browser_device>"))
+              .map((c) => c.text)
+              .join("\n");
             input.value = [input.value, text].filter(Boolean).join("\n");
             input.oninput();
             input.focus();
@@ -1317,6 +1324,8 @@ function mentionPicker() {
         );
       if (!hits.length) return close();
       if (!q) {
+        const firstDevice = hits.findIndex((item) => item.kind === "device");
+        if (firstDevice > 0) hits.unshift(...hits.splice(firstDevice, 1));
         const firstSkill = hits.findIndex((item) => item.kind === "skill");
         if (firstSkill > 1) hits.splice(1, 0, ...hits.splice(firstSkill, 1));
       }
@@ -1341,7 +1350,14 @@ function mentionPicker() {
         row.append(
           el("span", item.label),
           el("small", item.description),
-          el("b", item.kind === "skill" ? "技能" : "插件"),
+          el(
+            "b",
+            item.kind === "device"
+              ? "设备"
+              : item.kind === "skill"
+                ? "技能"
+                : "插件",
+          ),
         );
         box.append(row);
       });
@@ -1920,8 +1936,88 @@ function setupPickers() {
   };
 }
 const profileMenu = $("#profileMenu");
+$("#devices").onclick = () => {
+  const root = panel("浏览器设备");
+  root.className = "devicePanel";
+  const list = el("div"),
+    name = el("input"),
+    note = el("p"),
+    code = el("code");
+  name.placeholder = "设备名称";
+  name.value = "公司电脑";
+  name.maxLength = 24;
+  const show = async () => {
+    try {
+      const rows = await api("devices");
+      list.replaceChildren();
+      if (!rows.length) list.append(el("p", "暂无在线设备"));
+      for (const row of rows) {
+        const use = btn("引用", () => {
+          $("aside").hidden = true;
+          input.focus();
+          input.setRangeText(
+            "@" + row.token + " ",
+            input.selectionStart,
+            input.selectionEnd,
+            "end",
+          );
+          input.oninput();
+        });
+        list.append(
+          el("strong", "● " + row.name),
+          use,
+          btn("断开", async () => {
+            try {
+              await api("devices", { action: "disconnect", id: row.id });
+              await show();
+            } catch (e) {
+              note.textContent = e.message;
+            }
+          }),
+        );
+      }
+    } catch (e) {
+      note.textContent = e.message;
+    }
+  };
+  const pair = btn("生成配对码", async () => {
+    try {
+      const result = await api("devices", {
+        action: "pair",
+        name: name.value.trim(),
+      });
+      code.textContent = result.code;
+      note.textContent = "3 分钟内有效，仅可使用一次。请勿分享。";
+      setTimeout(() => {
+        if (code.textContent === result.code) code.textContent = "";
+      }, 180000);
+    } catch (e) {
+      note.textContent = e.message;
+    }
+  });
+  root.append(
+    list,
+    btn("刷新设备", show),
+    el("h3", "添加浏览器"),
+    el(
+      "p",
+      "在电脑安装 Codex 浏览器助手扩展，点击扩展图标，填入以下服务器地址和配对码。",
+    ),
+    el("code", location.origin),
+    name,
+    pair,
+    code,
+    note,
+    el(
+      "p",
+      "连接后刷新设备，或在对话框输入 @ 选择设备。关闭扩展控制窗口即断开。",
+    ),
+  );
+  show();
+};
 let profileData = {};
 const menuIcons = {
+  devices: "M3 4h18v13H3zM8 21h8M12 17v4",
   accounts: "M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4",
   theme: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm4 5-2 6-6 2 2-6Z",
   personal:

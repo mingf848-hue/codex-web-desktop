@@ -47,5 +47,8 @@ export async function resolveMentions(text, catalog) {
     tokens.add(match[1].toLowerCase());
   if (!tokens.size) return [];
   const items = await catalog();
+  for (const token of tokens)
+    if (/^device-[a-f0-9]{12}$/.test(token) && !items.has(token))
+      throw Error("浏览器设备已断开，请重新配对并选择设备");
   return [...tokens].flatMap((token) => items.get(token)?.input || []);
 }

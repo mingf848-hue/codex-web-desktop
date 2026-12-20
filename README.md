@@ -78,3 +78,7 @@ node queue-test.mjs
 ## 许可
 
 项目采用 [ISC 许可](LICENSE)。图标相关许可见 [LobeHub](desktop/lobehub-LICENSE) 和 [Lucide](desktop/lucide-LICENSE)。远程画面使用 [noVNC](https://github.com/novnc/noVNC)（MPL 2.0），浏览器镜像使用 Firefox ESR 和 TigerVNC。第三方软件和服务适用各自的许可及条款。项目不附带 OpenAI 服务额度。
+
+## 连接电脑浏览器
+
+[安装 Codex 浏览器助手并配对](desktop/BROWSER.md)。支持跨标签页截图、可见控件识别、坐标点击和输入。

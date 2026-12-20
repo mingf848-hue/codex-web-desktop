@@ -1,3 +1,4 @@
+import { deviceHub } from "./devices.mjs";
 import { mentionCatalog } from "./mentions.mjs";
 import { attachBrowser } from "./browser-session.mjs";
 import { browserCommand } from "./access.mjs";
@@ -172,7 +173,9 @@ await uploads.sweep();
 setInterval(() => uploads.sweep(), 60000).unref();
 const updateCLI = createUpdater({ busy: () => active.size > 0 });
 const mentions = async (cwd) =>
-  mentionCatalog(rpc, (await projects()).includes(cwd) ? cwd : home);
+  devices.add(
+    await mentionCatalog(rpc, (await projects()).includes(cwd) ? cwd : home),
+  );
 const deliver = createDelivery({
   mentions,
   rpc,
@@ -194,6 +197,7 @@ async function api(body) {
     ].includes(body.op)
   ) {
     try {
+      if (body.op === "switchAccount") devices.reset();
       return await accounts.handle(body);
     } catch (e) {
       throw Error(
@@ -362,6 +366,7 @@ async function api(body) {
       throw Error("服务器暂时无法加载应用目录");
     }
   }
+  if (op === "devices") return devices.api(body);
   if (op === "plugins")
     return installedPlugins(rpc, (await projects()).includes(cwd) ? cwd : home);
   if (op === "mentions")
@@ -428,8 +433,10 @@ const server = http
     );
     try {
       if (await routeAccess(req, res)) {
-        if (req.url === "/desktop/logout" && res.statusCode < 300)
+        if (req.url === "/desktop/logout" && res.statusCode < 300) {
           stopBrowser();
+          devices.reset();
+        }
         return;
       }
       if (!/^\/desktop(?:\/|$)/.test(req.url)) {
@@ -521,6 +528,7 @@ const server = http
   })
   .listen(Number(process.env.DESKTOP_PORT || 17684));
 
+const devices = deviceHub(server);
 const stopBrowser = attachBrowser(server, {
   authorized,
   origin,

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><title>Codex 浏览器助手</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font: 14px/1.6 system-ui;
+      background: #f5f6f8;
+      color: #202733;
+      margin: 22px;
+    }
+    h1 {
+      font-size: 21px;
+    }
+    label {
+      display: block;
+      font-weight: 600;
+    }
+    input,
+    button {
+      padding: 11px 14px;
+      border-radius: 12px;
+      font: inherit;
+      width: 100%;
+      margin: 5px 0 14px;
+    }
+    input {
+      border: 1px solid #d2d9df;
+    }
+    button {
+      cursor: pointer;
+      color: white;
+      background: #15624c;
+      border: 0;
+    }
+    #stop,
+    #deny {
+      background: #ad352d;
+    }
+    p,
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      background: white;
+      padding: 12px;
+      border-radius: 12px;
+      max-height: 220px;
+      overflow: auto;
+    }
+    #status {
+      font-weight: 600;
+    }
+    small {
+      color: #596473;
+    }
+    img {
+      width: 100%;
+      vertical-align: top;
+    }
+    #shot {
+      position: relative;
+    }
+    #point {
+      position: absolute;
+      border-radius: 100%;
+      width: 16px;
+      height: 16px;
+      border: 3px solid red;
+      box-shadow: 0 0 0 2px white;
+      transform: translate(-50%, -50%);
+    }
+  </style>
+  <link rel="icon" href="icon32.png"><h1><img src="icon48.png" alt="" style="width:36px;vertical-align:middle;margin-right:8px">Codex 浏览器助手</h1><small>独立扩展 · 非官方</small>
+  <p id="status">未连接</p>
+  <form id="form">
+    <label
+      >可信服务器网址<input
+        id="site"
+        type="url"
+        placeholder="https://your-server.example"
+        required
+    /></label>
+    <label>一次性配对码<input id="code" autocomplete="off" required /></label>
+    <p>
+      连接期间，服务器上的 Codex
+      可查看所有普通网页的标题、可见内容和截图，也可切换标签页及滚动。请先关闭敏感页面。点击、输入和导航等操作需在此确认。仅连接公司允许且你信任的服务器。
+    </p>
+    <button>授权本次会话并连接</button>
+  </form>
+  <section id="online" hidden>
+    <button id="stop">立即断开</button>
+    <small>关闭此窗口也会断开。重新连接需要新配对码。</small>
+    <p id="last"></p>
+    <div id="review" hidden>
+      <strong>请核对目标和操作</strong>
+      <div id="shot">
+        <img id="preview" alt="" /><span id="point" hidden></span>
+      </div>
+      <pre id="details"></pre>
+      <button id="deny">拒绝</button><button id="allow">允许本次操作</button>
+    </div>
+  </section>
+  <script type="module" src="control.js"></script>
+</html>

@@ -1727,3 +1727,43 @@ body .user,
   color: var(--muted);
   font: 12px system-ui;
 }
+
+.devicePanel {
+  padding: 12px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.devicePanel code,
+.devicePanel input {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.devicePanel code:empty {
+  display: none;
+}
+.devicePanel div {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 5px;
+}
+.devicePanel strong {
+  overflow-wrap: anywhere;
+  color: #169971;
+}
+.devicePanel button {
+  background: var(--soft);
+  padding: 7px 10px;
+  border-radius: 10px;
+}
+.devicePanel button:hover {
+  background: var(--hover);
+}

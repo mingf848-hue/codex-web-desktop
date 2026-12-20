@@ -9,3 +9,5 @@ desktop/*.test.mjs
 desktop/*-test.mjs
 desktop/*-browser.mjs
 desktop/.*
+!desktop/extension/
+!desktop/extension/actions.mjs

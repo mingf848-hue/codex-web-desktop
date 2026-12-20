@@ -33,6 +33,7 @@ export function attachBrowser(
   let active;
   const stop = () => active?.terminate();
   server.on("upgrade", async (req, socket, head) => {
+    if (req.url === "/desktop/device") return;
     socket.on("error", () => socket.destroy());
     try {
       const protocol = req.headers["sec-websocket-protocol"] || "";

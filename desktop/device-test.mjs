@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { readFile } from "node:fs/promises";
+import { chromium } from "playwright-core";
+import { resolveMentions } from "./mentions.mjs";
+import { deviceHub } from "./devices.mjs";
+import { actions, validate } from "./extension/actions.mjs";
+const site = () =>
+  createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(
+      '<title>Demo</title><button onclick="this.textContent=123">Try</button><input><div style="height:3000px"></div>',
+    );
+  });
+const server = site(),
+  one = site(),
+  two = site(),
+  hub = deviceHub(server);
+for (const s of [server, one, two]) {
+  s.listen(0, "127.0.0.1");
+  await once(s, "listening");
+}
+const url = (s) => "http://127.0.0.1:" + s.address().port;
+const ext = resolve("extension");
+const ctx = await chromium.launchPersistentContext("", {
+  executablePath: process.env.CHROMIUM_PATH,
+  headless: false,
+  args: [
+    "--no-sandbox",
+    "--disable-extensions-except=" + ext,
+    "--load-extension=" + ext,
+  ],
+});
+try {
+  const sw =
+    ctx.serviceWorkers()[0] ||
+    (await ctx.waitForEvent("serviceworker", { timeout: 7000 }));
+  const a = await ctx.newPage(),
+    b = await ctx.newPage();
+  await a.goto(url(one));
+  await b.goto(url(two));
+  const panel = await ctx.newPage();
+  panel.setDefaultTimeout(5000);
+  await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
+  assert.equal(
+    await panel.evaluate(() => chrome.runtime.getManifest().version),
+    "1.0.1",
+  );
+  const { code } = hub.api({ action: "pair", name: "Office" });
+  async function connect() {
+    await panel.fill("#site", url(server));
+    await panel.fill("#code", code);
+    await panel.click("button");
+  }
+  await connect();
+  await panel.getByText(/控制中/).waitFor();
+  const [device] = hub.add(new Map()).values();
+  const [ref] = await resolveMentions("请@" + device.token + " 测试", () =>
+    hub.add(new Map()),
+  );
+  assert.equal(ref.text, device.input.text);
+  const socket = device.input.text.match(
+    /\/tmp\/codex-web-device-[\w-]+\/bridge/,
+  )[0];
+  const cmd = async (c, approve) => {
+    const res = promisify(execFile)(
+      process.execPath,
+      ["device-command.mjs", socket, JSON.stringify(c)],
+      { timeout: 9000 },
+    );
+    if (approve) await Promise.race([panel.click(approve), res]);
+    return JSON.parse((await res).stdout);
+  };
+  const tabs = await cmd({ action: "tabs" });
+  assert.equal(tabs.length, 2);
+  const tab = tabs.find((t) => t.origin === url(one)).tab;
+  await cmd({ action: "switch", tab });
+  const snap = () => cmd({ action: "snapshot", tab });
+  let shot = await snap();
+  assert.equal((await readFile(shot.file))[0], 255);
+  const click = ({ x, y }) => ({
+    action: "click",
+    x,
+    y,
+    tab,
+    frame: shot.frame,
+  });
+  const button = click(shot.controls[0]);
+  await assert.rejects(cmd(button, "#deny"), /本机已拒绝/);
+  assert.equal(await a.textContent("button"), "Try");
+  await cmd(button, "#allow");
+  assert.equal(await a.textContent("button"), "123");
+  await assert.rejects(cmd(button), /截图失效/);
+  shot = await snap();
+  await cmd(click(shot.controls[1]), "#allow");
+  shot = await snap();
+  await cmd({ action: "type", tab, frame: shot.frame, text: "测试" }, "#allow");
+  assert.equal(await a.inputValue("input"), "测试");
+  assert.equal(await b.inputValue("input"), "");
+  shot = await snap();
+  await cmd({
+    action: "scroll",
+    tab,
+    frame: shot.frame,
+    x: 100,
+    y: 150,
+    dy: 350,
+  });
+  await a.waitForFunction(() => scrollY > 0, null, { timeout: 3000 });
+  const opened = await cmd(
+    { action: "open", url: url(two) + "/new" },
+    "#allow",
+  );
+  await cmd({ action: "close", tab: opened.tab }, "#allow");
+  assert.equal((await cmd({ action: "tabs" })).length, 2);
+  for (const action of actions)
+    assert.equal(
+      validate({
+        action,
+        tab,
+        x: 1,
+        y: 1,
+        ...(action === "drag" ? { toX: 2, toY: 2 } : {}),
+        dy: 1,
+        frame: "x",
+        text: "a",
+        key: "Enter",
+        url: url(one),
+      }).action,
+      action,
+    );
+  assert.throws(() => validate({ action: "eval" }));
+  assert.throws(() => validate({ action: "open", url: "javascript:void(0)" }));
+  await panel.click("#stop");
+  await connect();
+  await panel.getByText(/配对码无效/).waitFor();
+  assert.equal(hub.api({}).length, 0);
+  await assert.rejects(
+    resolveMentions("@" + device.token, () => hub.add(new Map())),
+    /已断开/,
+  );
+  console.log(
+    "Device pairing, tabs, screenshot, approval, click, typing, scrolling, stale frame and replay passed",
+  );
+} finally {
+  await ctx.close();
+  hub.reset();
+  for (const s of [server, one, two]) s.close();
+}
