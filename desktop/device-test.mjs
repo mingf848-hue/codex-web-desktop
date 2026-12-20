@@ -13,7 +13,7 @@ const site = () =>
   createServer((req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.end(
-      '<title>Demo</title><button onclick="this.textContent=123">Try</button><input><div style="height:3000px"></div>',
+      '<title>Demo</title><button onclick="this.textContent=123">Try</button><input onkeydown="document.title=event.key"><div style="height:3000px"></div>',
     );
   });
 const server = site(),
@@ -48,7 +48,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.2",
+    "1.0.3",
   );
   const { code } = hub.api({ action: "pair", name: "Office" });
   async function connect() {
@@ -98,12 +98,62 @@ try {
   await cmd(button);
   assert.equal(await a.textContent("button"), "123");
   await assert.rejects(cmd(button), /截图失效/);
+  const begin = performance.now();
   shot = await snap();
   await cmd(click(shot.controls[1]));
   shot = await snap();
   await cmd({ action: "type", tab, frame: shot.frame, text: "测试" });
+  console.log(
+    "Click + type incl two snapshots (ms)",
+    Math.round(performance.now() - begin),
+  );
   assert.equal(await a.inputValue("input"), "测试");
   assert.equal(await b.inputValue("input"), "");
+  shot = await cmd({ action: "snapshot", light: true, tab });
+  await a.evaluate(() => {
+    const input = document.querySelector("input");
+    input.replaceWith(input.cloneNode(true));
+  });
+  await assert.rejects(
+    cmd({ ...click(shot.controls[1]), input: "wrong" }),
+    /输入框已变化/,
+  );
+  assert.equal(await a.inputValue("input"), "测试");
+  const fastStart = performance.now();
+  shot = await cmd({ action: "snapshot", light: true, tab });
+  assert(!shot.file);
+  const field = shot.controls.find((el) => el.editable);
+  assert(field);
+  await cmd({ ...click(field), input: "搜索", enter: true });
+  console.log(
+    "Light snapshot + click + type + Enter (ms)",
+    Math.round(performance.now() - fastStart),
+  );
+  assert.equal(await a.inputValue("input"), "测试搜索");
+  assert.equal(await a.title(), "Enter");
+  assert.equal(await b.inputValue("input"), "");
+  shot = await cmd({ action: "snapshot", light: true, tab });
+  await assert.rejects(
+    cmd({ ...click(shot.controls[0]), input: "wrong" }),
+    /目标不是可编辑控件/,
+  );
+  assert.throws(() =>
+    validate({ ...click(field), input: "wrong", frame: "old-client" }),
+  );
+  assert.throws(() =>
+    validate({ ...click(field), input: "wrong", enter: "yes" }),
+  );
+  // Playwright also attaches a debugger. Probe our extension's own session.
+  const attached = () =>
+    panel.evaluate(async (tabId) => {
+      try {
+        await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+        return true;
+      } catch {
+        return false;
+      }
+    }, tab);
+  assert(await attached());
   shot = await snap();
   await cmd({
     action: "scroll",
@@ -113,8 +163,9 @@ try {
     y: 150,
     dy: 350,
   });
-  await a.waitForFunction(() => scrollY > 0, null, { timeout: 3000 });
+  await a.waitForFunction(() => scrollY === 350, null, { timeout: 3000 });
   const opened = await cmd({ action: "open", url: url(two) + "/new" });
+  assert(!(await attached()));
   await cmd({ action: "close", tab: opened.tab });
   assert.equal((await cmd({ action: "tabs" })).length, 2);
   for (const action of actions)
@@ -135,7 +186,17 @@ try {
     );
   assert.throws(() => validate({ action: "eval" }));
   assert.throws(() => validate({ action: "open", url: "javascript:void(0)" }));
+  await snap();
+  assert(await attached());
+  if (process.env.TEST_DEVICE_IDLE) {
+    await panel.waitForTimeout(31000);
+    assert(!(await attached()));
+    await snap();
+    assert(await attached());
+    console.log("Idle release and resume passed");
+  }
   await panel.click("#stop");
+  assert(!(await attached()));
   await connect();
   await panel.getByText(/配对码无效/).waitFor();
   assert.equal(hub.api({}).length, 0);

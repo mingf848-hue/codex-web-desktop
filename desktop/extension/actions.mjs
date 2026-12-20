@@ -75,5 +75,21 @@ export function validate(c) {
     ].includes(c.key)
   )
     throw Error("按键无效");
+  if (
+    c.light !== undefined &&
+    (c.action !== "snapshot" || typeof c.light !== "boolean")
+  )
+    throw Error("控件模式无效");
+  if (c.input !== undefined || c.enter !== undefined) {
+    if (
+      c.action !== "click" ||
+      !c.frame.startsWith("fast-") ||
+      typeof c.input !== "string" ||
+      !c.input.length ||
+      c.input.length > 4096 ||
+      (c.enter !== undefined && typeof c.enter !== "boolean")
+    )
+      throw Error("连续输入参数无效");
+  }
   return c;
 }
