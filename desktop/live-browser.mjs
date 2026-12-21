@@ -78,8 +78,16 @@ const server = createServer(async (req, res) => {
       requests.delete(body.id);
       channel.notify(thread, { prompts: true });
       return json({});
+    case "predict":
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      return json({ text: "继续生成完整表格" });
     case "send":
       messages.push(body);
+      if (body.text === "测一下") {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        active.set(thread, { id: "next", items: {} });
+        return json({ id: thread, turn: "next" });
+      }
       return json({ id: thread, turn, steered: true });
     case "usage":
       return json({ windows: [] });
@@ -213,6 +221,131 @@ try {
     assert.equal(await page.locator("#live .answer").count(), 0);
     assert.deepEqual(errors, []);
     console.log("Streaming and both question paths passed", width);
+    await page.close();
+  }
+  for (const width of [1280, 390]) {
+    messages.length = 0;
+    history = [
+      {
+        id: "old",
+        status: "completed",
+        items: [{ id: "old1", type: "agentMessage", text: "上个回复" }],
+      },
+    ];
+    const page = await browser.newPage({ viewport: { width, height: 800 } });
+    page.setDefaultTimeout(5200);
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(() => (localStorage.current = "example"));
+    await page.goto("http://127.0.0.1:" + server.address().port + "/desktop/");
+    await page.getByText("上个回复", { exact: true }).waitFor();
+    const input = page.locator("#input");
+    await input.fill("测一下");
+    await page.evaluate(() => {
+      window.positions = [];
+      window.trace = true;
+      function sample() {
+        const row = document.querySelector("#state");
+        window.positions.push([
+          Math.round(
+            document.querySelector("#composer").getBoundingClientRect().top,
+          ),
+          Math.round(
+            document.querySelector("#feed").getBoundingClientRect().bottom,
+          ),
+          row.textContent,
+          document.querySelectorAll("#live .user").length,
+        ]);
+        if (window.trace) requestAnimationFrame(sample);
+      }
+      sample();
+    });
+    const started = page.waitForResponse(
+      (r) => r.request().postDataJSON()?.op === "stream",
+    );
+    await page.click("#send");
+    await started;
+    await page.waitForTimeout(180);
+    const item = {
+      type: "userMessage",
+      id: "client",
+      clientId: messages[0].requestId,
+      content: [{ type: "text", text: "测一下" }],
+    };
+    active.get(thread).items[item.id] = item;
+    channel.notify(thread, { item });
+    await page.waitForTimeout(120);
+    const positions = await page.evaluate(() => {
+      window.trace = false;
+      return window.positions;
+    });
+    const span = (i) =>
+      Math.max(...positions.map((row) => row[i])) -
+      Math.min(...positions.map((row) => row[i]));
+    console.log(
+      "Composer and feed movement (px)",
+      width,
+      span(0),
+      span(1),
+      "missing preview while awaiting item",
+      positions.some((row) => row[2].includes("正在思考") && !row[3]),
+    );
+    assert(span(0) <= 1 && span(1) <= 1);
+    assert(
+      !positions.some((row) => row[2].includes("正在思考") && row[3] !== 1),
+    );
+    const reply = { id: "agent", type: "agentMessage", text: "预览已生成。" };
+    history.push({ id: "next", status: "completed", items: [item, reply] });
+    active.delete(thread);
+    channel.notify(thread);
+    const hint = page.locator("#prediction");
+    await hint.waitFor({ state: "visible" });
+    assert.equal(await input.inputValue(), "");
+    assert.equal(messages.length, 1);
+    if (width > 800) await input.press("Tab");
+    else await hint.click();
+    assert.equal(await input.inputValue(), "继续生成完整表格");
+    assert.equal(messages.length, 1);
+    await page.waitForFunction(
+      () => localStorage["draft:example"] === "继续生成完整表格",
+    );
+    const show = () => page.evaluate(() => predict(turns.at(-1)));
+    await input.fill("");
+    await show();
+    await input.press("Escape");
+    assert(await hint.isHidden());
+    if (width <= 800) {
+      await show();
+      await input.press("Space");
+      assert.equal(await input.inputValue(), "继续生成完整表格");
+      await input.fill("");
+    }
+    await show();
+    await input.dispatchEvent("compositionstart");
+    assert(await hint.isHidden());
+    await input.dispatchEvent("compositionend");
+    await show();
+    await input.fill("我自己写");
+    assert(await hint.isHidden());
+    await input.fill("");
+    await page.evaluate(() => {
+      void predict(turns.at(-1));
+      input.value = "已有草稿";
+      input.oninput();
+    });
+    await page.waitForTimeout(230);
+    assert.equal(await input.inputValue(), "已有草稿");
+    assert(await hint.isHidden());
+    await input.fill("");
+    await show();
+    await page.evaluate(() => {
+      settingsPanel();
+      document.querySelector("#togglePredictions").click();
+    });
+    assert(await hint.isHidden());
+    await show();
+    assert(await hint.isHidden());
+    assert.equal(messages.length, 1);
+    assert.deepEqual(errors, []);
     await page.close();
   }
 } finally {

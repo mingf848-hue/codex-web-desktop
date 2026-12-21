@@ -286,8 +286,26 @@ function settingsPanel() {
         : "已关闭");
   }
   label();
+  const predictions = btn("", () => {
+    localStorage.predictions =
+      localStorage.predictions === "off" ? "on" : "off";
+    dismissPrediction();
+    predictionLabel();
+  });
+  predictions.id = "togglePredictions";
+  function predictionLabel() {
+    const on = localStorage.predictions !== "off";
+    predictions.setAttribute("aria-pressed", String(on));
+    predictions.textContent = "输入框预测 · " + (on ? "已开启" : "已关闭");
+  }
+  predictionLabel();
   r.append(
     el("h3", "工作台"),
+    predictions,
+    el(
+      "p",
+      "回复后可用最近一轮文字生成下一句建议。每次预测额外使用一次模型请求，不会自动发送。",
+    ),
     toggle,
     notice,
     btn("MCP 服务", () => $("#mcp").click()),
@@ -451,13 +469,19 @@ function status(label = "") {
     return;
   phase = label;
   state.classList.toggle("working", !!label);
-  state.replaceChildren();
   if (!label) {
+    state.replaceChildren();
     phaseStart = 0;
     return;
   }
   phaseStart ||= Date.now();
-  state.append(el("span", label, "phase"), el("span", "", "clock"));
+  const current = state.querySelector(".phase");
+  if (current) current.textContent = label;
+  else
+    state.replaceChildren(
+      el("span", label, "phase"),
+      el("span", "0 秒", "clock"),
+    );
 }
 setInterval(() => {
   const clock = $("#state .clock");
@@ -863,13 +887,14 @@ function flushText() {
   if (follow) feed.scrollTop = feed.scrollHeight;
   if (pending) frameId = requestAnimationFrame(flushText);
 }
-function clearLive() {
+function clearLive(keepTurn) {
   cancelAnimationFrame(frameId);
   frameId = 0;
   currentLive = undefined;
   currentRequests = [];
   liveItems.clear();
-  $("#live").replaceChildren();
+  for (const node of [...$("#live").children])
+    if (!keepTurn || node.dataset.previewTurn !== keepTurn) node.remove();
   renderRequests([]);
 }
 function updateItem(item) {
@@ -880,6 +905,20 @@ function updateItem(item) {
         n.dataset.preview === item.clientId ||
         n.textContent === item.content?.[0]?.text,
     );
+    if (
+      pending &&
+      pending.textContent === item.content?.[0]?.text &&
+      item.content.length === 1
+    ) {
+      delete pending.dataset.preview;
+      delete pending.dataset.previewTurn;
+      pending.dataset.item = item.id;
+      const root = el("div", "", "live-item");
+      pending.before(root);
+      root.append(pending);
+      liveItems.set(item.id, { root });
+      return;
+    }
     pending?.remove();
   }
   let entry = liveItems.get(item.id);
@@ -965,8 +1004,9 @@ function receive(data) {
 function live(r) {
   const follow = nearEnd();
   liveTurn = r.live?.id || "";
-  if (!r.live || currentLive?.id !== r.live.id) clearLive();
+  if (!r.live || currentLive?.id !== r.live.id) clearLive(r.live?.id);
   if (r.live) {
+    dismissPrediction();
     if (!running.includes(id)) {
       running.push(id);
       controls();
@@ -1012,6 +1052,7 @@ async function read(more = false, anchor) {
   if (!streamKey || !currentLive || currentLive.id !== r.live?.id) live(r);
   if (more) feed.scrollTop = feed.scrollHeight - pos;
   else if (follow) feed.scrollTop = feed.scrollHeight;
+  return r.live ? null : turns.at(-1);
 }
 function draft() {
   const text = [
@@ -1030,6 +1071,7 @@ function draft() {
 let selectedThread, pickers;
 async function openThread(r, anchor) {
   if (busy || !ready) return;
+  dismissPrediction();
   selectedThread = r;
   $("#hits").hidden = !anchor;
   $("#delivery").textContent = "";
@@ -1293,6 +1335,7 @@ async function uploadFiles(items) {
   }
 }
 function attachments() {
+  if (files.length) dismissPrediction();
   $("#fileHint").hidden = !files.length;
   $("#attachments").replaceChildren(
     ...files.map((f, i) =>
@@ -1338,6 +1381,7 @@ input.onpaste = (e) => {
   }
 };
 input.oninput = () => {
+  dismissPrediction();
   input.style.height = "auto";
   input.style.height = input.scrollHeight + "px";
   draft();
@@ -1367,6 +1411,10 @@ function send() {
 }
 function updateQueue() {
   const pending = $("#outbox");
+  // A normal send already has a status line. Keep a multi-message queue
+  // visible until the final receipt, without inserting a row for one POST.
+  pending.hidden =
+    !outbox.length || (outbox.length === 1 && !pending.textContent);
   pending.textContent = outbox.length
     ? (outbox.length > 1 ? "待发送 " + outbox.length + " 条 · " : "发送中 · ") +
       (outbox[0].original.trim() || outbox[0].files[0].name).slice(0, 80)
@@ -1396,6 +1444,7 @@ async function drain() {
     input.oninput();
     updateQueue();
     if (!running.includes(id)) status();
+    if (!id && !archived) $("#welcome").hidden = false;
     $("#delivery").textContent = [
       "TimeoutError",
       "TypeError",
@@ -1419,7 +1468,8 @@ async function deliverNext({
   const originalId = id,
     active = running.includes(id);
   const notice = $("#delivery");
-  notice.textContent = active ? "正在补充消息…" : "";
+  notice.textContent = "";
+  if (!id) $("#welcome").hidden = true;
   if (!active) status("正在发送");
   let waiting;
   try {
@@ -1470,12 +1520,8 @@ async function deliverNext({
     localStorage.current = id;
     $("#welcome").hidden = true;
     if (!running.includes(id)) running.push(id);
-    notice.textContent = r.steered ? "已加入当前任务" : "";
-    if (r.steered)
-      setTimeout(() => {
-        if (notice.textContent === "已加入当前任务") notice.textContent = "";
-      }, 2400);
-    else status("正在思考");
+    notice.textContent = "";
+    if (!r.steered) status("正在思考");
     watch(r.turn);
     schedule(450);
     const preview = [text, ...sentFiles.map((f) => "📎 " + f.name)]
@@ -1489,8 +1535,8 @@ async function deliverNext({
     ) {
       const message = el("div", preview, "user");
       message.dataset.preview = payload.requestId;
+      message.dataset.previewTurn = r.turn;
       $("#live").append(message);
-      enter(message);
     }
     feed.scrollTop = feed.scrollHeight;
     if (!originalId) $("#title").textContent = preview.slice(0, 40);
@@ -1502,6 +1548,9 @@ async function deliverNext({
 $("#stop").onclick = async () => {
   await api("stop", { id });
   schedule(100);
+};
+$("#send").onmousedown = (e) => {
+  if (document.activeElement === input) e.preventDefault();
 };
 $("#send").onclick = send;
 function mentionPicker() {
@@ -1642,9 +1691,104 @@ function mentionPicker() {
     return true;
   };
 }
+const prediction = $("#prediction");
+let predictionVersion = 0,
+  composing = false;
+function dismissPrediction() {
+  predictionVersion++;
+  prediction.hidden = true;
+  input.removeAttribute("aria-describedby");
+  prediction.firstElementChild.textContent = "";
+  prediction.removeAttribute("title");
+}
+function canPredict() {
+  return (
+    ready &&
+    id &&
+    !archived &&
+    !busy &&
+    !composing &&
+    !dialog.open &&
+    localStorage.predictions !== "off" &&
+    !input.value &&
+    !files.length &&
+    !outbox.length &&
+    !running.includes(id) &&
+    !currentRequests.length &&
+    $("#hits").hidden &&
+    $("#mentionOptions").hidden
+  );
+}
+async function predict(turn) {
+  if (!turn || turn.status !== "completed" || turn.error || !canPredict())
+    return;
+  const last = turn.items.findLast((i) => i.type === "agentMessage");
+  if (!last?.text || last.questions?.length || last.delivery === "async")
+    return;
+  const thread = id,
+    version = ++predictionVersion;
+  try {
+    const { text } = await api("predict", { id: thread, turn: turn.id });
+    if (
+      !text ||
+      version !== predictionVersion ||
+      thread !== id ||
+      !canPredict() ||
+      turns.at(-1)?.id !== turn.id
+    )
+      return;
+    prediction.firstElementChild.textContent = text;
+    prediction.lastElementChild.textContent = mobile() ? "点按采用" : "Tab";
+    prediction.title = text;
+    prediction.hidden = false;
+    input.setAttribute("aria-describedby", "prediction");
+  } catch {
+    // Suggestions are optional. Never interrupt typing or the reply stream.
+  }
+}
+function acceptPrediction() {
+  if (prediction.hidden || !canPredict()) return;
+  input.value = prediction.firstElementChild.textContent;
+  input.oninput();
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+prediction.onmousedown = (e) => e.preventDefault();
+prediction.onclick = acceptPrediction;
+input.addEventListener("compositionstart", () => {
+  composing = true;
+  dismissPrediction();
+});
+input.addEventListener("compositionend", () => {
+  composing = false;
+});
+window.addEventListener("storage", (event) => {
+  if (event.key === "predictions" && event.newValue === "off")
+    dismissPrediction();
+});
+
 const handleMention = mentionPicker();
 input.onkeydown = (e) => {
-  if (e.isComposing || e.keyCode === 229 || handleMention(e)) return;
+  if (e.isComposing || composing || e.keyCode === 229 || handleMention(e))
+    return;
+  if (
+    !prediction.hidden &&
+    !e.shiftKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    !e.ctrlKey
+  ) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      dismissPrediction();
+      return;
+    }
+    if ((e.key === "Tab" || (mobile() && e.key === " ")) && canPredict()) {
+      e.preventDefault();
+      acceptPrediction();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !mobile()) {
     e.preventDefault();
     send();
@@ -1681,8 +1825,9 @@ async function poll() {
         stream?.abort();
         stream = null;
         streamKey = "";
-        if ($("#hits").hidden) await read();
-        if (version !== pollVersion) return;
+        const completed = $("#hits").hidden ? await read() : null;
+        if (version !== pollVersion || current !== id) return;
+        if (completed) void predict(completed);
         await list();
         controls();
       } else if (id && !streamKey && !streaming) live(r);

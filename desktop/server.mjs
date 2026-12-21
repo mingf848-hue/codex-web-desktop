@@ -1,3 +1,4 @@
+import { predictions } from "./predictions.mjs";
 import { liveUpdates, userPrompt, userReply } from "./live.mjs";
 import { download } from "./downloads.mjs";
 import { deviceHub } from "./devices.mjs";
@@ -67,6 +68,7 @@ function rpc(method, params, timeout) {
     write({ id, method, params });
   });
 }
+const suggestions = predictions(rpc);
 const apps = marketplace(rpc);
 let sending = 0;
 const accounts = createAccounts(rpc, () => active.size > 0 || sending > 0);
@@ -79,6 +81,8 @@ socket.on("message", (line) => {
     apps.clear();
   if (m.method === "account/login/completed") accounts.completed(p);
   if (!m.method) return pending.get(m.id)?.(m);
+  if (m.id == null && suggestions.receive(m.method, p)) return;
+  if (m.method === "account/updated") suggestions.clear();
   if (m.id != null) {
     if (m.method === "item/tool/requestUserInput") {
       const prompt = userPrompt(m);
@@ -114,16 +118,19 @@ socket.on("message", (line) => {
     return;
   }
   if (m.method === "thread/closed") {
+    suggestions.forget(k);
     opened.delete(k);
     active.delete(k);
     for (const [id, a] of approvals) if (a.thread === k) approvals.delete(id);
     updates.notify(k);
   }
   if (m.method === "turn/started") {
+    suggestions.forget(k);
     active.set(k, { id: p.turn.id, items: {} });
     updates.notify(k);
   }
   if (m.method === "turn/completed" && active.get(k)?.id === p.turn.id) {
+    suggestions.complete(k, p.turn, Object.values(active.get(k).items));
     active.delete(k);
     for (const [id, a] of approvals) if (a.thread === k) approvals.delete(id);
     updates.notify(k);
@@ -348,6 +355,10 @@ async function api(body) {
       requests: [...approvals.values()].filter((a) => a.thread === id),
     };
   }
+  if (op === "predict") {
+    if (active.has(id) || accounts.locked()) return { text: "" };
+    return { text: await suggestions.get(id, body.turn) };
+  }
   if (op === "live")
     return {
       running: [...active.keys()],
@@ -373,6 +384,7 @@ async function api(body) {
   if (op === "archive" || op === "unarchive") {
     if (active.has(id)) throw Error("任务运行中，请先停止任务");
     const result = await rpc("thread/" + op, key);
+    suggestions.forget(id);
     opened.delete(id);
     return result;
   }

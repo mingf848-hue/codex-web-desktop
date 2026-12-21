@@ -4,7 +4,7 @@
   "description": "",
   "main": "server.mjs",
   "scripts": {
-    "test": "node --check server.mjs && node --check ui.js && node --check finder.js && node --check accounts.js && node --check market.js && node --test live.test.mjs browser-session.test.mjs connector.test.mjs marketplace.test.mjs accounts.test.mjs delivery.test.mjs catalog.test.mjs quota.test.mjs uploads.test.mjs downloads.test.mjs",
+    "test": "node --check server.mjs && node --check ui.js && node --check finder.js && node --check accounts.js && node --check market.js && node --test predictions.test.mjs live.test.mjs browser-session.test.mjs connector.test.mjs marketplace.test.mjs accounts.test.mjs delivery.test.mjs catalog.test.mjs quota.test.mjs uploads.test.mjs downloads.test.mjs",
     "start": "node server.mjs"
   },
   "keywords": [],

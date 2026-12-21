@@ -404,11 +404,16 @@
           <div id="attachments"></div>
           <small id="fileHint" hidden>单个文件 512 MB · 合计 1 GB · 上传后保留 12 小时</small>
           <div id="uploadProgress" hidden><span role="status"></span><progress max="100"></progress><button id="cancelUpload">取消上传</button></div>
-          <textarea
-            rows="2"
-            id="input"
-            placeholder="向 Codex 提问或描述任务"
-          ></textarea>
+          <div class="composer-text">
+            <textarea
+              rows="2"
+              id="input"
+              placeholder="向 Codex 提问或描述任务"
+            ></textarea>
+            <button type="button" id="prediction" tabindex="-1" hidden>
+              <span></span><kbd>Tab</kbd>
+            </button>
+          </div>
           <footer>
             <button
               id="add"
