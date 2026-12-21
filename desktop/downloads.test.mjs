@@ -4,7 +4,9 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile, symlink, link } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { download } from "./downloads.mjs";
+import { readFile, readdir } from "node:fs/promises";
+import { unzipSync } from "fflate";
+import { download, downloadExtension } from "./downloads.mjs";
 
 test("authenticated file download preserves names and refuses paths and links", async () => {
   const root = await mkdtemp(tmpdir() + "/web-files-");
@@ -48,5 +50,43 @@ test("authenticated file download preserves names and refuses paths and links", 
   } finally {
     server.close();
     await rm(root, { recursive: true });
+  }
+});
+
+test("extension download requires login and contains only this build's installable files", async () => {
+  const server = createServer((req, res) =>
+    downloadExtension(req, res, () => req.headers.cookie === "test=1"),
+  );
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url =
+      "http://127.0.0.1:" + server.address().port + "/desktop/extension.zip";
+    assert.equal((await fetch(url)).status, 401);
+    const response = await fetch(url, { headers: { cookie: "test=1" } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/zip");
+    const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    const manifest = JSON.parse(Buffer.from(files["manifest.json"]));
+    assert.equal(
+      response.headers.get("content-disposition"),
+      'attachment; filename="Codex-Web-Remote-' + manifest.version + '.zip"',
+    );
+    const names = (await readdir(new URL("./extension/", import.meta.url)))
+      .filter((n) => !n.startsWith("."))
+      .sort();
+    assert.deepEqual(Object.keys(files).sort(), names);
+    for (const name of names)
+      assert.deepEqual(
+        Buffer.from(files[name]),
+        await readFile(new URL("./extension/" + name, import.meta.url)),
+      );
+    for (const name of [
+      manifest.background.service_worker,
+      ...Object.values(manifest.icons),
+    ])
+      assert(files[name]);
+  } finally {
+    server.close();
   }
 });

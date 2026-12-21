@@ -2332,6 +2332,20 @@ const profileMenu = $("#profileMenu");
 $("#devices").onclick = () => {
   const root = panel("浏览器设备");
   root.className = "devicePanel";
+  const download = el("a", "下载浏览器扩展", "extensionDownload");
+  download.href = "/desktop/extension.zip";
+  download.download = "";
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const path = document.createElementNS(icon.namespaceURI, "path");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  path.setAttribute(
+    "d",
+    "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+  );
+  icon.append(path);
+  download.prepend(icon);
+  download.append(el("span", "ZIP"));
   const list = el("div"),
     name = el("input"),
     note = el("p"),
@@ -2392,10 +2406,12 @@ $("#devices").onclick = () => {
     list,
     btn("刷新设备", show),
     el("h3", "添加浏览器"),
+    download,
     el(
       "p",
-      "在电脑安装 Codex Web 远程操控扩展，点击扩展图标，填入以下服务器地址和配对码。",
+      "解压后，在 Chrome 或 Edge 的扩展管理页开启开发者模式，点击“加载已解压的扩展程序”，选择含 manifest.json 的文件夹。",
     ),
+    el("p", "点击扩展图标，填入下方服务器地址和配对码。"),
     el("code", location.origin),
     name,
     pair,

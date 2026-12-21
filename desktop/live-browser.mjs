@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { chromium } from "playwright-core";
+import { downloadExtension } from "./downloads.mjs";
 import { liveUpdates, userPrompt, userReply } from "./live.mjs";
 const active = new Map(),
   requests = new Map(),
@@ -23,6 +24,7 @@ const assets = {
 };
 const server = createServer(async (req, res) => {
   const name = req.url.replace(/^\/desktop\//, "");
+  if (name === "extension.zip") return downloadExtension(req, res, () => true);
   if (name !== "api") {
     if (
       !Object.hasOwn(assets, name) &&
@@ -58,6 +60,8 @@ const server = createServer(async (req, res) => {
           { model: "test", displayName: "test", supportedReasoningEfforts: [] },
         ],
       });
+    case "devices":
+      return json([]);
     case "list":
       return json({
         rows: [{ id: thread, name: "示例", cwd: "/tmp" }],
@@ -238,6 +242,25 @@ try {
     await page.addInitScript(() => (localStorage.current = "example"));
     await page.goto("http://127.0.0.1:" + server.address().port + "/desktop/");
     await page.getByText("上个回复", { exact: true }).waitFor();
+    if (width < 800) await page.click("#menu");
+    await page.click("#profile");
+    await page.click("#devices");
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("link", { name: /下载浏览器扩展/ }).click(),
+    ]);
+    const { version } = JSON.parse(
+      await readFile(new URL("./extension/manifest.json", import.meta.url)),
+    );
+    assert.equal(
+      download.suggestedFilename(),
+      "Codex-Web-Remote-" + version + ".zip",
+    );
+    assert.equal(await download.failure(), null);
+    assert.equal(page.context().pages().length, 1);
+    assert(await page.getByText("生成配对码").isVisible());
+    await page.click("#close");
+    console.log("Direct browser download passed", width, version);
     const input = page.locator("#input");
     await input.fill("测一下");
     await page.evaluate(() => {

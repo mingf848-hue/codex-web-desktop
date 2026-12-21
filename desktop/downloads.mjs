@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
+import { zipSync } from "fflate";
 import { pipeline } from "node:stream/promises";
 
 export async function download(req, res, authorized, root = "/mnt/data") {
@@ -35,5 +36,52 @@ export async function download(req, res, authorized, root = "/mnt/data") {
     else res.destroy();
   } finally {
     await file?.close();
+  }
+}
+
+// Only ship the extension's runtime files. Pairing and server configuration
+// stay outside the archive, including on self-hosted installations.
+const extensionFiles = [
+  "manifest.json",
+  "worker.js",
+  "actions.mjs",
+  "control.html",
+  "control.js",
+  "icon16.png",
+  "icon32.png",
+  "icon48.png",
+  "icon128.png",
+  "ICON-LICENSE.txt",
+];
+
+export async function downloadExtension(req, res, authorized) {
+  if (!(await authorized(req))) {
+    res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("请先登录网页版");
+  }
+  try {
+    const files = Object.fromEntries(
+      await Promise.all(
+        extensionFiles.map(async (name) => [
+          name,
+          await readFile(new URL("./extension/" + name, import.meta.url), {
+            flag: constants.O_RDONLY | constants.O_NOFOLLOW,
+          }),
+        ]),
+      ),
+    );
+    const { version } = JSON.parse(files["manifest.json"]);
+    if (!/^\d+(?:\.\d+){0,3}$/.test(version)) throw Error("版本号无效");
+    const zip = zipSync(files);
+    res.writeHead(200, {
+      "Content-Type": "application/zip",
+      "Content-Disposition": `attachment; filename="Codex-Web-Remote-${version}.zip"`,
+      "Content-Length": zip.length,
+      "Cache-Control": "private, no-store",
+    });
+    res.end(zip);
+  } catch {
+    res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("扩展安装包不可用，请检查部署文件。");
   }
 }

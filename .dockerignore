@@ -10,4 +10,13 @@ desktop/*-test.mjs
 desktop/*-browser.mjs
 desktop/.*
 !desktop/extension/
+!desktop/extension/manifest.json
+!desktop/extension/worker.js
 !desktop/extension/actions.mjs
+!desktop/extension/control.html
+!desktop/extension/control.js
+!desktop/extension/icon16.png
+!desktop/extension/icon32.png
+!desktop/extension/icon48.png
+!desktop/extension/icon128.png
+!desktop/extension/ICON-LICENSE.txt
