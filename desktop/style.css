@@ -1767,3 +1767,77 @@ body .user,
 .devicePanel button:hover {
   background: var(--hover);
 }
+
+.live-item {
+  display: contents;
+}
+.stream-text {
+  white-space: pre-wrap;
+}
+#requests:not(:empty) {
+  max-height: min(42dvh, 360px);
+  padding: 2px 2px 4px;
+}
+.question-card {
+  margin: 8px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--bg);
+}
+.question-card fieldset {
+  margin: 0 0 12px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.question-card legend {
+  padding: 0 0 6px;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+.question-card fieldset button,
+.question-card input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 5px 0;
+  padding: 9px 12px;
+  background: var(--soft);
+  color: inherit;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  text-align: left;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.question-card fieldset button:hover {
+  background: var(--hover);
+}
+.question-card fieldset button[aria-pressed="true"] {
+  background: var(--hover);
+  border-color: currentColor;
+}
+.question-card fieldset button[aria-pressed="true"]::before {
+  content: "✓  ";
+}
+.question-card small {
+  display: block;
+}
+.question-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.question-actions button {
+  background: var(--ink);
+  color: var(--bg);
+  flex-shrink: 0;
+  padding: 8px 16px;
+  border-radius: 20px;
+}
+.question-actions button:disabled {
+  opacity: 0.5;
+}

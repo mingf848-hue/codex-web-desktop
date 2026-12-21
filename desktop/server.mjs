@@ -1,3 +1,4 @@
+import { liveUpdates, userPrompt, userReply } from "./live.mjs";
 import { download } from "./downloads.mjs";
 import { deviceHub } from "./devices.mjs";
 import { mentionCatalog } from "./mentions.mjs";
@@ -35,6 +36,7 @@ const pending = new Map(),
   opened = new Set(),
   active = new Map(),
   approvals = new Map();
+const updates = liveUpdates(active, approvals);
 let seq = 0;
 function write(x) {
   socket.send(JSON.stringify(x));
@@ -78,7 +80,15 @@ socket.on("message", (line) => {
   if (m.method === "account/login/completed") accounts.completed(p);
   if (!m.method) return pending.get(m.id)?.(m);
   if (m.id != null) {
-    if (
+    if (m.method === "item/tool/requestUserInput") {
+      const prompt = userPrompt(m);
+      if (!prompt)
+        return write({
+          id: m.id,
+          error: { code: -32602, message: "问题格式无效" },
+        });
+      approvals.set(m.id, prompt);
+    } else if (
       [
         "item/commandExecution/requestApproval",
         "item/fileChange/requestApproval",
@@ -94,23 +104,36 @@ socket.on("message", (line) => {
         id: m.id,
         error: { code: -32601, message: "请使用终端处理此请求" },
       });
+    if (approvals.has(m.id)) updates.notify(k, { prompts: true });
     return;
   }
-  if (m.method === "serverRequest/resolved") approvals.delete(p.requestId);
+  if (m.method === "serverRequest/resolved") {
+    const request = approvals.get(p.requestId);
+    approvals.delete(p.requestId);
+    if (request) updates.notify(request.thread, { prompts: true });
+    return;
+  }
   if (m.method === "thread/closed") {
     opened.delete(k);
     active.delete(k);
     for (const [id, a] of approvals) if (a.thread === k) approvals.delete(id);
+    updates.notify(k);
   }
-  if (m.method === "turn/started") active.set(k, { id: p.turn.id, items: {} });
+  if (m.method === "turn/started") {
+    active.set(k, { id: p.turn.id, items: {} });
+    updates.notify(k);
+  }
   if (m.method === "turn/completed" && active.get(k)?.id === p.turn.id) {
     active.delete(k);
     for (const [id, a] of approvals) if (a.thread === k) approvals.delete(id);
+    updates.notify(k);
   }
   const a = active.get(k);
-  if (!a) return;
-  if (m.method === "item/started" || m.method === "item/completed")
+  if (!a || (p.turnId && p.turnId !== a.id)) return;
+  if (m.method === "item/started" || m.method === "item/completed") {
     a.items[p.item.id] = p.item;
+    updates.notify(k, { item: p.item });
+  }
   if (m.method === "item/agentMessage/delta") {
     const item = (a.items[p.itemId] ??= {
       type: "agentMessage",
@@ -118,6 +141,7 @@ socket.on("message", (line) => {
       id: p.itemId,
     });
     item.text += p.delta;
+    updates.notify(k, { itemId: p.itemId, delta: p.delta });
   }
 });
 await rpc("initialize", {
@@ -327,16 +351,22 @@ async function api(body) {
   if (op === "live")
     return {
       running: [...active.keys()],
-      live: active.get(id),
-      requests: [...approvals.values()].filter((a) => a.thread === id),
+      ...(body.runningOnly ? {} : updates.snapshot(id)),
     };
-  if (
-    op === "approve" &&
-    approvals.has(id) &&
-    ["accept", "decline"].includes(decision)
-  ) {
-    write({ id, result: { decision } });
+  if (op === "answer" || op === "approve") {
+    const request = approvals.get(id);
+    if (op === "answer") write(userReply(request, body));
+    else {
+      if (
+        !request ||
+        request.kind === "input" ||
+        !["accept", "decline"].includes(decision)
+      )
+        throw Error("确认请求已失效");
+      write({ id, result: { decision } });
+    }
     approvals.delete(id);
+    updates.notify(request.thread, { prompts: true });
     return {};
   }
   if (op === "rename") return rpc("thread/name/set", { ...key, name });
@@ -497,32 +527,7 @@ const server = http
       }
       res.setHeader("Content-Type", "application/json");
       const body = JSON.parse(Buffer.concat(chunks));
-      if (body.op === "stream") {
-        res.setHeader("Content-Type", "application/x-ndjson");
-        res.setHeader("X-Accel-Buffering", "no");
-        let previous = "",
-          ticks = 0;
-        const timer = setInterval(() => {
-          const turn = active.get(body.id);
-          if (!turn || turn.id !== body.turn || ++ticks >= 300) {
-            clearInterval(timer);
-            res.end('{"refresh":true}\n');
-            return;
-          }
-          if (res.writableNeedDrain) return;
-          const snapshot = JSON.stringify({
-            live: turn,
-            requests: [...approvals.values()].filter(
-              (a) => a.thread === body.id,
-            ),
-          });
-          if (previous !== snapshot || ticks % 100 === 0)
-            res.write(snapshot + "\n");
-          previous = snapshot;
-        }, 100);
-        res.on("close", () => clearInterval(timer));
-        return;
-      }
+      if (body.op === "stream") return updates.subscribe(res, body);
       res.end(JSON.stringify(await api(body)));
     } catch (e) {
       res.writeHead(400, { "Content-Type": "application/json" });

@@ -26,7 +26,6 @@ let rows = [],
   models = [],
   files = [],
   busy = false,
-  liveText = "",
   pins = JSON.parse(localStorage.pins || "[]");
 const dialog = $("#login");
 dialog.oncancel = (e) => e.preventDefault();
@@ -426,7 +425,6 @@ function copy(text) {
     setTimeout(() => (button.textContent = "复制"), 1400);
   });
 }
-const progress = new Map();
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 function enter(node, offset = 6) {
   if (reduced.matches || document.hidden) return;
@@ -447,50 +445,6 @@ let stream,
   pollVersion = 0;
 function nearEnd() {
   return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 100;
-}
-function reveal(a, key) {
-  if (reduced.matches || document.hidden) return;
-  const walker = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
-  const pieces = [];
-  let total = 0;
-  while (walker.nextNode()) {
-    const node = walker.currentNode;
-    if (node.parentElement.closest("button")) continue;
-    const str = node.data;
-    const chars = Array.from(segments.segment(str), (x) => x.segment);
-    pieces.push({ node, chars, start: total });
-    total += chars.length;
-  }
-  let shown = Math.min(total, progress.get(key) || 0);
-  if (shown >= total) return;
-  a.classList.add("typing");
-  function paint() {
-    for (const piece of pieces) {
-      const { node, chars, start } = piece;
-      const count = Math.max(0, Math.min(chars.length, shown - start));
-      if (piece.painted === count) continue;
-      piece.painted = count;
-      node.data = chars.slice(0, count).join("");
-    }
-  }
-  paint();
-  let last = performance.now();
-  function frame(now) {
-    if (!a.isConnected) return;
-    const rate = Math.max(44, (total - shown) * 2.6);
-    const step = Math.floor(((now - last) * rate) / 1000);
-    if (step || document.hidden) {
-      const follow = nearEnd();
-      shown = document.hidden ? total : Math.min(total, shown + step);
-      progress.set(key, shown);
-      last = now;
-      paint();
-      if (shown === total) a.classList.remove("typing");
-      if (follow) feed.scrollTop = feed.scrollHeight;
-    }
-    if (shown < total) requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
 }
 function status(label = "") {
   if (phase === label && state.classList.contains("working") === !!label)
@@ -522,7 +476,12 @@ function watch(turn) {
       const r = await fetch("/desktop/api", {
         method: "POST",
         headers: { "x-desktop": "1" },
-        body: JSON.stringify({ op: "stream", id: current, turn }),
+        body: JSON.stringify({
+          op: "stream",
+          id: current,
+          turn,
+          incremental: true,
+        }),
         signal: controller.signal,
       });
       if (!r.ok) return;
@@ -536,7 +495,7 @@ function watch(turn) {
         buf = parts.pop();
         for (const line of parts) {
           const data = JSON.parse(line);
-          if (data.live) live(data);
+          receive(data);
         }
       }
     } catch {
@@ -569,10 +528,171 @@ function answerMarkdown(text) {
     },
   });
 }
-function render(root, turns, animate) {
+// A request stays mounted while text arrives, including between pointerdown
+// and click. Async questions belong to an assistant message, while a tool
+// prompt has a server request id and must receive a structured reply.
+const questionCards = new Map();
+function questionCard(key, questions, submit) {
+  const existing = questionCards.get(key);
+  if (existing) return existing;
+  const card = el("div", "", "question-card");
+  questionCards.set(key, card);
+  const notice = el("small");
+  notice.setAttribute("role", "status");
+  const confirm = btn("提交回答", async () => {
+    if (confirm.disabled || !complete()) return;
+    lock(true);
+    notice.textContent = "提交中…";
+    try {
+      await submit(values.slice());
+      notice.textContent = "已提交";
+      confirm.hidden = true;
+      for (const input of card.querySelectorAll('input[type="password"]'))
+        input.value = "";
+      values.fill("");
+    } catch (error) {
+      notice.textContent = error.message;
+      lock(false);
+    }
+  });
+  const values = questions.map(() => "");
+  const complete = () => values.every((v) => v.trim());
+  function lock(busy) {
+    for (const control of card.querySelectorAll("button,input"))
+      control.disabled = busy;
+    confirm.disabled = busy || !complete();
+  }
+  questions.forEach((q, n) => {
+    const group = el("fieldset");
+    group.append(el("legend", q.question || q.title || q.header));
+    const input = el("input");
+    input.type = q.isSecret ? "password" : "text";
+    input.autocomplete = "off";
+    input.placeholder = q.options?.length ? "或填写其他答案" : "填写答案";
+    input.setAttribute("aria-label", input.placeholder);
+    const buttons = [];
+    function choose(value, selected) {
+      values[n] = value;
+      for (const b of buttons)
+        b.setAttribute("aria-pressed", String(b === selected));
+      if (selected) input.value = "";
+      confirm.disabled = !complete();
+    }
+    for (const option of q.options || []) {
+      const label = typeof option === "string" ? option : option.label;
+      const b = btn(label, () => choose(label, b));
+      b.setAttribute("aria-pressed", "false");
+      if (option.description) b.append(el("small", option.description));
+      buttons.push(b);
+      group.append(b);
+    }
+    input.oninput = () => choose(input.value);
+    group.append(input);
+    card.append(group);
+  });
+  const actions = el("div", "", "question-actions");
+  actions.append(notice, confirm);
+  card.append(actions);
+  lock(false);
+  return card;
+}
+function asyncQuestions(item) {
+  const thread = id;
+  return questionCard(
+    JSON.stringify(["async", id, item.id]),
+    item.questions,
+    async (values) => {
+      if (thread !== id || !ready || archived || busy)
+        throw Error("请在当前对话可发送时重试");
+      const text = item.questions
+        .map((q, n) => q.title + "\n" + values[n])
+        .join("\n\n");
+      // Use the normal steering/receipt path without consuming a composer draft.
+      await new Promise((resolve, reject) => {
+        outbox.push({
+          original: text,
+          files: [],
+          cwd: cwd(),
+          model: model.value,
+          effort: effort.value,
+          requestId: crypto.randomUUID(),
+          question: { resolve, reject },
+        });
+        updateQueue();
+        drain();
+      });
+    },
+  );
+}
+function renderRequests(requests) {
+  const root = $("#requests"),
+    wanted = new Set();
+  for (const request of requests) {
+    const key = JSON.stringify(["request", id, request.turn, request.id]);
+    wanted.add(key);
+    if ([...root.children].some((child) => child.dataset.request === key))
+      continue;
+    let card;
+    if (request.kind === "input") {
+      card = questionCard(key, request.questions, (values) =>
+        api("answer", {
+          id: request.id,
+          thread: request.thread,
+          turn: request.turn,
+          values,
+        }),
+      );
+    } else {
+      card = el("div");
+      const error = el("small");
+      card.append(el("pre", request.label));
+      for (const decision of ["accept", "decline"]) {
+        card.append(
+          btn(decision === "accept" ? "允许一次" : "拒绝", async () => {
+            for (const b of card.querySelectorAll("button")) b.disabled = true;
+            try {
+              await api("approve", { id: request.id, decision });
+              error.textContent = "已提交";
+            } catch (e) {
+              error.textContent = e.message;
+              for (const b of card.querySelectorAll("button"))
+                b.disabled = false;
+            }
+          }),
+        );
+      }
+      card.append(error);
+    }
+    card.dataset.request = key;
+    root.append(card);
+  }
+  for (const child of [...root.children])
+    if (!wanted.has(child.dataset.request)) {
+      questionCards.delete(child.dataset.request);
+      child.remove();
+    }
+}
+
+function formatAnswer(a, text, highlight = true) {
+  a.innerHTML = DOMPurify.sanitize(answerMarkdown(text || ""), {
+    ALLOWED_TAGS:
+      "p br h1 h2 h3 h4 h5 h6 pre code a ul ol li strong em table tr td th tbody thead hr blockquote del".split(
+        " ",
+      ),
+    ALLOWED_ATTR: ["href", "class"],
+  });
+  a.querySelectorAll("a").forEach((l) => {
+    l.target = "_blank";
+    l.rel = "noopener noreferrer";
+  });
+  a.querySelectorAll("pre code").forEach((c) => {
+    if (highlight && c.textContent.length < 30000) hljs.highlightElement(c);
+    c.parentNode.prepend(copy(c.textContent));
+  });
+}
+function render(root, turns) {
   root.replaceChildren();
   for (const t of turns) {
-    let index = 0;
     for (const i of t.items) {
       if (i.type === "userMessage") {
         const text = i.content
@@ -595,24 +715,10 @@ function render(root, turns, animate) {
       } else if (i.type === "agentMessage") {
         const a = el("div", "", "answer");
         a.dataset.item = i.id;
-        a.innerHTML = DOMPurify.sanitize(answerMarkdown(i.text || ""), {
-          ALLOWED_TAGS:
-            "p br h1 h2 h3 h4 h5 h6 pre code a ul ol li strong em table tr td th tbody thead hr blockquote del".split(
-              " ",
-            ),
-          ALLOWED_ATTR: ["href", "class"],
-        });
-        a.querySelectorAll("a").forEach((l) => {
-          l.target = "_blank";
-          l.rel = "noopener noreferrer";
-        });
-        a.querySelectorAll("pre code").forEach((c) => {
-          if (c.textContent.length < 30000) hljs.highlightElement(c);
-          c.parentNode.prepend(copy(c.textContent));
-        });
+        formatAnswer(a, i.text);
         a.append(copy(i.text));
         root.append(a);
-        if (animate && t.id === animate) reveal(a, t.id + ":" + index++);
+        if (i.questions?.length && !archived) root.append(asyncQuestions(i));
       } else if (i.type !== "reasoning") {
         const d = el("details");
         d.append(
@@ -720,21 +826,111 @@ async function changeArchive(target, restore) {
 }
 $("#archiveCurrent").onclick = () => changeArchive(id, false);
 $("#restore").onclick = () => changeArchive(id, true);
-function live(r) {
-  liveTurn = r.live?.id || "";
-  const near = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
-  const text = JSON.stringify([r.live, r.requests]);
-  if (text === liveText) return;
-  liveText = text;
-  if (r.live) {
-    if (!running.includes(id)) {
-      running.push(id);
-      controls();
-      draw();
-    }
-    const items = Object.values(r.live.items);
-    const last = items.at(-1);
-    const phaseLabel = r.requests.length
+let currentLive,
+  currentRequests = [],
+  frameId;
+const liveItems = new Map();
+// Limit the smoothing queue to a few frames. A slow frame or a final
+// message always catches up, without replaying the answer from the start.
+function appendVisible(entry, text) {
+  entry.node.appendData(text);
+  // Keep the unfinished paragraph as one text node. Format only closed
+  // blocks while streaming, then parse the full Markdown on item completion.
+  if (!text.includes("\n")) return;
+  const pending = entry.node.data;
+  const end = pending.lastIndexOf("\n\n");
+  if (end < 0) return;
+  const block = pending.slice(0, end + 2);
+  if ((block.match(/^ {0,3}(?:```|~~~)/gm) || []).length % 2 !== 0) return;
+  const fragment = el("div");
+  formatAnswer(fragment, block, false);
+  entry.node.parentNode.before(...fragment.childNodes);
+  entry.node.deleteData(0, end + 2);
+}
+function flushText() {
+  frameId = 0;
+  const follow = nearEnd();
+  let pending = false;
+  for (const entry of liveItems.values()) {
+    if (!entry.queue?.length) continue;
+    const count =
+      reduced.matches || document.hidden || performance.now() - entry.since > 95
+        ? entry.queue.length
+        : Math.max(1, Math.ceil(entry.queue.length / 3));
+    appendVisible(entry, entry.queue.splice(0, count).join(""));
+    if (entry.queue.length) pending = true;
+  }
+  if (follow) feed.scrollTop = feed.scrollHeight;
+  if (pending) frameId = requestAnimationFrame(flushText);
+}
+function clearLive() {
+  cancelAnimationFrame(frameId);
+  frameId = 0;
+  currentLive = undefined;
+  currentRequests = [];
+  liveItems.clear();
+  $("#live").replaceChildren();
+  renderRequests([]);
+}
+function updateItem(item) {
+  if (item.type === "reasoning") return;
+  if (item.type === "userMessage") {
+    const pending = [...$("#live").querySelectorAll("[data-preview]")].find(
+      (n) =>
+        n.dataset.preview === item.clientId ||
+        n.textContent === item.content?.[0]?.text,
+    );
+    pending?.remove();
+  }
+  let entry = liveItems.get(item.id);
+  if (!entry) {
+    const root = el("div", "", "live-item");
+    $("#live").append(root);
+    entry = { root };
+    liveItems.set(item.id, entry);
+  }
+  const open = entry.root.querySelector("details")?.open;
+  entry.queue = null;
+  entry.node = null;
+  render(entry.root, [{ id: currentLive.id, items: [item] }]);
+  if (open && entry.root.querySelector("details"))
+    entry.root.querySelector("details").open = true;
+}
+function appendText(itemId, delta) {
+  const item = (currentLive.items[itemId] ??= {
+    id: itemId,
+    type: "agentMessage",
+    text: "",
+  });
+  if (!liveItems.has(itemId)) updateItem(item);
+  const entry = liveItems.get(itemId);
+  if (!entry.queue) {
+    const a = entry.root.querySelector(".answer");
+    if (!a) return;
+    const p = el("p", "", "stream-text");
+    entry.node = document.createTextNode("");
+    p.append(entry.node);
+    a.replaceChildren(p, copy(""));
+    appendVisible(entry, item.text || "");
+    entry.queue = [];
+  }
+  item.text += delta;
+  if (!entry.queue.length) entry.since = performance.now();
+  if (delta.length > 500 || reduced.matches || document.hidden) {
+    const follow = nearEnd();
+    appendVisible(entry, entry.queue.join("") + delta);
+    entry.queue.length = 0;
+    if (follow) feed.scrollTop = feed.scrollHeight;
+  } else {
+    for (const part of segments.segment(delta)) entry.queue.push(part.segment);
+    if (!frameId) frameId = requestAnimationFrame(flushText);
+  }
+}
+function updatePhase() {
+  if (!currentLive) return;
+  const last = Object.values(currentLive.items).at(-1);
+  status(
+    currentRequests.length
       ? "等待确认"
       : last?.type === "agentMessage" && last.text
         ? "正在回复"
@@ -742,27 +938,55 @@ function live(r) {
           ? "正在执行命令"
           : last?.type === "mcpToolCall" && last.status === "inProgress"
             ? "正在使用工具"
-            : "正在思考";
-    status(phaseLabel);
-    if (items.length)
-      render(
-        $("#live"),
-        [{ id: r.live.id, items }],
-        $("#hits").hidden ? r.live.id : undefined,
-      );
+            : "正在思考",
+  );
+}
+function receive(data) {
+  if (data.live) return live(data);
+  if (!currentLive || data.ping || data.refresh) return;
+  if (typeof data.delta === "string") {
+    const first = !currentLive.items[data.itemId]?.text;
+    appendText(data.itemId, data.delta);
+    if (first) updatePhase();
+    return;
+  }
+  const follow = nearEnd();
+  if (data.item) {
+    currentLive.items[data.item.id] = data.item;
+    updateItem(data.item);
+  }
+  if (data.requests) {
+    currentRequests = data.requests;
+    renderRequests(currentRequests);
+  }
+  updatePhase();
+  if (follow) feed.scrollTop = feed.scrollHeight;
+}
+function live(r) {
+  const follow = nearEnd();
+  liveTurn = r.live?.id || "";
+  if (!r.live || currentLive?.id !== r.live.id) clearLive();
+  if (r.live) {
+    if (!running.includes(id)) {
+      running.push(id);
+      controls();
+      draw();
+    }
+    const previous = currentLive;
+    currentLive = r.live;
+    for (const item of Object.values(currentLive.items)) {
+      if (
+        !previous ||
+        JSON.stringify(previous.items[item.id]) !== JSON.stringify(item)
+      )
+        updateItem(item);
+    }
     watch(r.live.id);
-  } else $("#live").replaceChildren();
-  $("#requests").replaceChildren();
-  for (const a of r.requests)
-    $("#requests").append(
-      el("pre", a.label),
-      ...["accept", "decline"].map((x) =>
-        btn(x === "accept" ? "允许一次" : "拒绝", () =>
-          api("approve", { id: a.id, decision: x }),
-        ),
-      ),
-    );
-  if (near) feed.scrollTop = feed.scrollHeight;
+  }
+  currentRequests = r.requests || [];
+  renderRequests(currentRequests);
+  updatePhase();
+  if (follow) feed.scrollTop = feed.scrollHeight;
 }
 let readVersion = 0;
 async function read(more = false, anchor) {
@@ -779,18 +1003,21 @@ async function read(more = false, anchor) {
   older = r.cursor;
   turns = r.turns.concat(more ? turns : []).filter((t) => t.id !== r.live?.id);
   const pos = feed.scrollHeight,
-    animation = anchor ? undefined : expected.get(id),
-    follow = !animation || nearEnd();
+    follow = anchor || !expected.has(id) || nearEnd();
   if (turns.some((t) => t.id === expected.get(id) && t.status !== "inProgress"))
     expected.delete(id);
-  render($("#history"), turns, animation);
+  render($("#history"), turns);
   if (older) $("#history").prepend(btn("查看更早消息", () => read(true)));
-  live(r);
+  // A history fetch may predate deltas already received on the live stream.
+  if (!streamKey || !currentLive || currentLive.id !== r.live?.id) live(r);
   if (more) feed.scrollTop = feed.scrollHeight - pos;
   else if (follow) feed.scrollTop = feed.scrollHeight;
 }
 function draft() {
-  const text = [...outbox.map((m) => m.original), input.value]
+  const text = [
+    ...outbox.filter((m) => !m.question).map((m) => m.original),
+    input.value,
+  ]
     .filter(Boolean)
     .join("\n");
   try {
@@ -823,14 +1050,12 @@ async function openThread(r, anchor) {
   $("#title").textContent = r?.name || (archived ? "已归档" : "新对话");
   $("#welcome").hidden = !!id || archived;
   $("#history").replaceChildren();
-  $("#live").replaceChildren();
-  $("#requests").replaceChildren();
-  liveText = "";
+  clearLive();
+  questionCards.clear();
   liveTurn = "";
   stream?.abort();
   stream = null;
   streamKey = "";
-  progress.clear();
   phaseStart = 0;
   state.textContent = "";
   phase = "";
@@ -1158,7 +1383,11 @@ async function drain() {
     }
   } catch (error) {
     // Keep later messages in order, including anything typed during the wait.
-    input.value = [...outbox.map((m) => m.original), input.value]
+    for (const entry of outbox) entry.question?.reject(error);
+    input.value = [
+      ...outbox.filter((m) => !m.question).map((m) => m.original),
+      input.value,
+    ]
       .filter(Boolean)
       .join("\n");
     files = [...outbox.flatMap((m) => m.files), ...files];
@@ -1184,6 +1413,7 @@ async function deliverNext({
   original,
   files: sentFiles,
   requestId,
+  question,
   ...settings
 }) {
   const originalId = id,
@@ -1220,6 +1450,7 @@ async function deliverNext({
       r = await sendWithReceipt(payload);
     }
     outbox.shift();
+    question?.resolve();
     updateQueue();
     if (originalId !== r.id) {
       localStorage.removeItem("draft:" + originalId);
@@ -1229,12 +1460,11 @@ async function deliverNext({
         $("#title").textContent = "副本 · " + $("#title").textContent;
         $("#continuation").textContent =
           "已在副本中继续。原终端后续进度不会同步到这里。";
-        $("#live").replaceChildren();
-        $("#requests").replaceChildren();
+        clearLive();
+        questionCards.clear();
       }
     }
     liveTurn = r.turn;
-    liveText = "";
     draft();
     expected.set(id, r.turn);
     localStorage.current = id;
@@ -1258,6 +1488,7 @@ async function deliverNext({
       )
     ) {
       const message = el("div", preview, "user");
+      message.dataset.preview = payload.requestId;
       $("#live").append(message);
       enter(message);
     }
@@ -1424,7 +1655,8 @@ async function poll() {
   try {
     if (!dialog.open) {
       const current = id,
-        r = await api("live", { id });
+        streaming = !!streamKey,
+        r = await api("live", { id, runningOnly: streaming });
       if (current !== id || version !== pollVersion) return;
       if (busy) {
         if (id && r.live && !streamKey) live(r);
@@ -1444,7 +1676,7 @@ async function poll() {
         draw();
       }
       if (done.length) refreshUsage();
-      if (done.includes(id) || (expected.has(id) && !r.live)) {
+      if (done.includes(id) || (expected.has(id) && !r.running.includes(id))) {
         status();
         stream?.abort();
         stream = null;
@@ -1453,7 +1685,7 @@ async function poll() {
         if (version !== pollVersion) return;
         await list();
         controls();
-      } else if (id && !streamKey) live(r);
+      } else if (id && !streamKey && !streaming) live(r);
       if (state.textContent === "连接中断，正在重试…") state.textContent = "";
     }
   } catch {
