@@ -944,7 +944,12 @@ async function diagnose(options, tab, page, dest, run) {
     count: p.rows.length,
     pending: p.pending.size,
     overflow: p.overflow,
-    rows: structuredClone(p.rows),
+    rows: structuredClone(p.rows).map((row) => ({
+      ...row,
+      fields: Object.keys(p.options.fields).map(
+        (key) => row.fields[key] ?? null,
+      ),
+    })),
   };
   if (options.op === "stop") await clearProbe();
   return out;
@@ -1026,6 +1031,25 @@ function jsonTypes(fields, group, text, meta) {
   }
   return classify(fields, group, null, false);
 }
+// Compare CDP's network string directly. URL.search drops a bare '?'.
+function urlShape(request, url, base) {
+  const raw = request.url;
+  const fragment = request.urlFragment;
+  const q = raw.indexOf("?");
+  return {
+    exact: raw === base,
+    emptyQueryOnly: raw === base + "?",
+    hasNonEmptyQuery: q >= 0 && q + 1 < raw.length,
+    paramCount: url.searchParams.size,
+    fragment:
+      typeof fragment !== "string" || !fragment.startsWith("#")
+        ? "unobserved"
+        : fragment === "#"
+          ? "empty"
+          : "nonEmpty",
+  };
+}
+
 chrome.debugger.onEvent.addListener(async (source, event, e) => {
   const p = probe;
   if (!p || source.tabId !== p.dest.tabId || source.sessionId) return;
@@ -1070,6 +1094,7 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
     const method = e.request.method;
     const body = { format: "empty" };
     const row = {
+      urlShape: urlShape(e.request, url, origin + path),
       body,
       response: { format: "unavailable" },
       occurrence:

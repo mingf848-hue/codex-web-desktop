@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.10
+# Codex Web 远程操控 1.0.11
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -35,6 +35,17 @@ count 为已观察到的请求数，pending 为尚未完成的数量。按行核
 - 每行 body.format 和 response.format 标识 json、nonJson 或 unavailable。未附带请求体时 body.format 为 empty。只在声明 response 字段且响应 MIME 为 JSON 时解析响应体。nonJson 也可能表示响应 MIME 非 JSON。仅解析成功的 JSON 对象提供 topLevelCount，统计顶层键数量，数组和标量不提供该项。
 - occurrence 从 1 开始，对同一方法和精确路径按发起顺序计数。即使查询参数或正文不同也会累计，不能据此判定报文相同。count 最多为 10，超出时 overflow 为 true。
 - 数字字段仍以 number 匹配类型。numberKind 区分 safeInteger、unsafeInteger、decimal、exponent、outOfRange 和 unknown。采用原始 JSON 数字记法分类，旧浏览器未提供原始数字标记时为 unknown。unsafeInteger 不能当作精确整数，decimal 和 exponent 也不承诺数值精度。match 只表示类型是否符合预期。
+
+### URL 比对与无名称结果
+
+start、read 和 stop 的命令格式不变。每条 rows 记录新增固定的 urlShape 对象，直接比较 CDP Network.requestWillBeSent 的 request.url 和配置的 origin + path。片段单独判断，不影响以下前两项。
+
+- exact 为 true 表示网络 URL 字符串与 origin + path 完全相同。
+- emptyQueryOnly 为 true 表示网络 URL 只多了末尾的空问号。此时 exact 为 false，即使 paramCount 为 0。
+- hasNonEmptyQuery 表示问号后有字符。paramCount 按 URLSearchParams 计数，重名参数重复计入，单独的分隔符不计入。
+- fragment 取自 CDP 的 request.urlFragment。empty 表示只看到了井号，nonEmpty 表示井号后有内容，unobserved 表示 CDP 没有提供可判断的片段。unobserved 不能证明页面原始 href 没有片段。网络 URL 完全匹配也不能证明页面 href 完全匹配。
+
+**兼容性变化**　row.fields 改为数组，按 start 中 Object.keys(fields) 的顺序读取，索引从 0 开始。调用方保留自己的顺序表，未产生结果的位置为 null。例如上面的三个字段依次对应 row.fields[0]、row.fields[1] 和 row.fields[2]。结果不包含 URL、参数名、片段内容、业务字段名或字段值。诊断不接受脚本，不修改页面。
 
 ## 连续操作
 
@@ -74,7 +85,7 @@ count 为已观察到的请求数，pending 为尚未完成的数量。按行核
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.10.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.11.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

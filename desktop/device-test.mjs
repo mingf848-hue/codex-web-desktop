@@ -63,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.10",
+    "1.0.11",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -234,11 +234,11 @@ try {
   assert.equal(row.method, "POST");
   assert.equal(row.status, 200);
   assert(row.ms >= 0);
-  assert.equal(row.fields["body.item"].actual, "string");
-  assert.equal(row.fields["body.item"].match, false);
-  assert.equal(row.fields["query.kind"].match, true);
-  assert.equal(row.fields["response.data.ok"].match, true);
-  assert.equal(row.fields["response.data.absent"].actual, "missing");
+  assert.equal(row.fields[0].actual, "string");
+  assert.equal(row.fields[0].match, false);
+  assert.equal(row.fields[4].match, true);
+  assert.equal(row.fields[5].match, true);
+  assert.equal(row.fields[6].actual, "missing");
   assert(!JSON.stringify(report).includes("privateExample"));
   assert.deepEqual(row.body, { format: "json", topLevelCount: 2 });
   assert.deepEqual(row.response, { format: "json", topLevelCount: 1 });
@@ -255,18 +255,77 @@ try {
   assert.equal(report.pending, 0);
   const [, numbers, plain] = report.rows;
   assert.equal(numbers.occurrence, 2);
-  assert.equal(numbers.fields["body.item"].numberKind, "safeInteger");
-  assert.equal(numbers.fields["body.large"].numberKind, "unsafeInteger");
-  assert.equal(numbers.fields["body.fraction"].numberKind, "decimal");
-  assert.equal(numbers.fields["body.exp"].numberKind, "exponent");
+  assert.equal(numbers.fields[0].numberKind, "safeInteger");
+  assert.equal(numbers.fields[1].numberKind, "unsafeInteger");
+  assert.equal(numbers.fields[2].numberKind, "decimal");
+  assert.equal(numbers.fields[3].numberKind, "exponent");
   assert.equal(plain.body.format, "nonJson");
   assert.equal(plain.response.format, "nonJson");
-  assert.equal(plain.fields["body.item"].match, null);
+  assert.equal(plain.fields[0].match, null);
   assert(
     !/privateExample|900719925474099|password/.test(JSON.stringify(report)),
   );
   await diag({ op: "stop", id });
   await assert.rejects(read(), /失效/);
+  assert.throws(
+    () =>
+      validate({
+        action: "snapshot",
+        tab,
+        diagnose: { ...start, script: "invalid" },
+      }),
+    /参数无效/,
+  );
+  const shapeProbe = await diag(start);
+  await a.evaluate(async () => {
+    for (const suffix of [
+      "",
+      "?",
+      "#",
+      "#hiddenFragment",
+      "?#",
+      "?privateKey=privateValue&privateKey=again&bare#hiddenFragment",
+      "?&&",
+    ]) {
+      await (await fetch("/fixture" + suffix, { cache: "no-store" })).text();
+    }
+  });
+  const shapes = await diag({ op: "stop", id: shapeProbe.id });
+  assert.deepEqual(
+    shapes.rows.map((row) => row.urlShape),
+    [
+      [true, false, false, 0, "unobserved"],
+      [false, true, false, 0, "unobserved"],
+      [true, false, false, 0, "empty"],
+      [true, false, false, 0, "nonEmpty"],
+      [false, true, false, 0, "empty"],
+      [false, false, true, 3, "nonEmpty"],
+      [false, false, true, 0, "unobserved"],
+    ].map(
+      ([exact, emptyQueryOnly, hasNonEmptyQuery, paramCount, fragment]) => ({
+        exact,
+        emptyQueryOnly,
+        hasNonEmptyQuery,
+        paramCount,
+        fragment,
+      }),
+    ),
+  );
+  for (const result of [report, shapes]) {
+    const wire = JSON.stringify(result);
+    for (const forbidden of [
+      ...Object.keys(start.fields),
+      url(one),
+      "/fixture",
+      "hiddenFragment",
+      "privateKey",
+      "privateValue",
+      "privateExample",
+    ]) {
+      assert(!wire.includes(forbidden));
+    }
+  }
+  console.log("URL shape and no-name checks passed");
   async function invalidates(change) {
     const check = await diag(start);
     await change();

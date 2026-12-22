@@ -34,6 +34,10 @@ export function validate(c) {
       !["start", "read", "stop"].includes(d.op)
     )
       throw Error("诊断参数无效");
+    const allowed =
+      d.op === "start" ? ["op", "origin", "path", "fields"] : ["op", "id"];
+    if (Object.keys(d).some((k) => !allowed.includes(k)))
+      throw Error("诊断参数无效");
     if (d.op === "start") {
       if (
         typeof d.origin !== "string" ||
