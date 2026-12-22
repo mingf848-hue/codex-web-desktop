@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.8
+# Codex Web 远程操控 1.0.9
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -10,6 +10,25 @@
 4. 输入 @ 并按设备名搜索，选中后发出指令，例如“列出打开的标签页，切到测试页，截图并点击查询”。设备引用包含本次连接编号。重连后需重新选择。
 5. 配对后自动执行所有支持的浏览器操作，包括点击、拖动、输入、按键、导航和关闭标签页。扩展不再逐次询问。连接前请关闭无关和敏感页面。控制窗口显示最近操作。窗口尺寸、滚动位置或页面加载状态变化时需重新截图。超时或断线后先核对结果再重试。
 6. 需要停止时，点开扩展选择“立即断开”，或在网页版设备面板断开。退出浏览器、重载扩展、网络断线或服务重启后，需要重新配对。
+
+## 自动核对接口字段
+
+读取业务代码中的接口路径和校验条件。只对获授权的页面诊断，示例路径和字段均为虚构。通过已有设备命令发送以下 JSON，替换实际标签页编号、来源和精确路径。旧扩展可能返回普通快照，缺少 id 时停止并提示升级。
+
+```json
+{"action":"snapshot","tab":123,"diagnose":{"op":"start","origin":"https://example.org","path":"/example","fields":{"query.kind":"string","body.item":"number","response.data.ok":"boolean"}}}
+```
+
+拿到 id 后重新获取控件快照并执行既有页面操作。每次诊断命令使旧操作帧失效。将下面两条命令中的 ID 替换为返回的 id。在 30 秒内读取，等待预期请求完成后停止，不要因未观察到请求而重复提交。
+
+```json
+{"action":"snapshot","tab":123,"diagnose":{"op":"read","id":"ID"}}
+{"action":"snapshot","tab":123,"diagnose":{"op":"stop","id":"ID"}}
+```
+
+只观察当前活动标签页主文档的同源 Fetch 和 XHR。切换标签、页面导航、断开或超时会清除诊断。最多 10 次匹配、24 个预期字段。query 为字符串，body 和 response 支持 JSON，数组元素用数字下标。仅比较指定路径的类型，不返回请求头、原文或字段值。支持 string、number、boolean、object、array、null。
+
+count 为已观察到的请求数，pending 为尚未完成的数量。按行核验 method、status、ms 和 fields。missing 表示解析成功但找不到字段，unavailable 代表无法核验（例如非 JSON 或超过 65536 字符）。无匹配、未完成、重定向、失败、overflow 或无法核验时均不可判定通过。无法据此判断字段值是否相等。
 
 ## 连续操作
 
@@ -49,7 +68,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.8.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.9.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

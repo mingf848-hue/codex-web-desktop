@@ -68,6 +68,7 @@ function eligible(t) {
 let idle,
   detaching = Promise.resolve();
 function release() {
+  clearProbe(false);
   clearTimeout(idle);
   const old = target;
   target = null;
@@ -76,12 +77,15 @@ function release() {
 }
 chrome.debugger.onDetach.addListener((source) => {
   if (target?.tabId === source.tabId) {
+    clearProbe(false);
     target = null;
     frame = null;
     clearTimeout(idle);
   }
 });
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (probe?.dest.tabId === id && (change.url || change.status === "loading"))
+    clearProbe();
   if (
     target?.tabId === id &&
     change.url &&
@@ -443,6 +447,7 @@ async function execute(c, session, expectedOrigin) {
     } = await run("Page.getFrameTree");
     if (page.url.split("#")[0] !== t.url.split("#")[0])
       throw Error("页面已变化");
+    if (c.diagnose) return await diagnose(c.diagnose, current, page, dest, run);
     const reuse = prev && prev.dest === dest && prev.loader === page.loaderId;
     if (c.input !== undefined && !reuse)
       throw Error("输入框已过期，请重新截图");
@@ -851,3 +856,189 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
   }
   return { tree, ancestors, truncated: truncated || !!parent };
 }
+
+// One short-lived schema check per paired browser. Only expected paths and
+// type classifications survive the event callback, never the HAR or values.
+let probe;
+function clearProbe(disable = true) {
+  const p = probe;
+  probe = null;
+  if (!p) return;
+  clearTimeout(p.timer);
+  if (disable && target === p.dest)
+    return chrome.debugger
+      .sendCommand(p.dest, "Network.disable")
+      .catch(() => {});
+}
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  if (probe && windowId === probe.windowId && tabId !== probe.dest.tabId)
+    clearProbe();
+});
+
+async function diagnose(options, tab, page, dest, run) {
+  if (!tab.active || tab.pendingUrl) throw Error("请选择活动页");
+  if (options.op === "start") {
+    if (new URL(tab.url).origin !== options.origin) throw Error("诊断来源不符");
+    await clearProbe();
+    await run("Network.enable", {
+      maxPostDataSize: 65536,
+      maxResourceBufferSize: 262144,
+      maxTotalBufferSize: 1048576,
+    });
+    const p = (probe = {
+      dest,
+      windowId: tab.windowId,
+      frame: page.id,
+      loader: page.loaderId,
+      options,
+      id: crypto.randomUUID(),
+      pending: new Map(),
+      rows: [],
+      overflow: false,
+    });
+    p.timer = setTimeout(() => {
+      if (probe === p) clearProbe();
+    }, 30000);
+    return { id: p.id, expiresMs: 30000 };
+  }
+  const p = probe;
+  if (
+    !p ||
+    p.id !== options.id ||
+    p.dest !== dest ||
+    p.loader !== page.loaderId ||
+    new URL(tab.url).origin !== p.options.origin
+  )
+    throw Error("诊断已失效");
+  const out = {
+    count: p.rows.length,
+    pending: p.pending.size,
+    overflow: p.overflow,
+    rows: structuredClone(p.rows),
+  };
+  if (options.op === "stop") await clearProbe();
+  return out;
+}
+
+function classify(fields, group, source, valid = true) {
+  const output = {};
+  for (const [key, expected] of Object.entries(fields)) {
+    if (!key.startsWith(group + ".")) continue;
+    let value = source;
+    if (valid)
+      for (const part of key.split(".").slice(1)) {
+        if (
+          !value ||
+          typeof value !== "object" ||
+          !Object.hasOwn(value, part)
+        ) {
+          value = undefined;
+          break;
+        }
+        value = value[part];
+      }
+    const actual = !valid
+      ? "unavailable"
+      : value === undefined
+        ? "missing"
+        : value === null
+          ? "null"
+          : Array.isArray(value)
+            ? "array"
+            : typeof value;
+    output[key] = {
+      expected,
+      actual,
+      match: valid ? expected === actual : null,
+    };
+  }
+  return output;
+}
+function jsonTypes(fields, group, text) {
+  if (typeof text === "string" && text.length <= 65536) {
+    try {
+      return classify(fields, group, JSON.parse(text));
+    } catch {}
+  }
+  return classify(fields, group, null, false);
+}
+chrome.debugger.onEvent.addListener(async (source, event, e) => {
+  const p = probe;
+  if (
+    !p ||
+    source.tabId !== p.dest.tabId ||
+    source.sessionId ||
+    !event.startsWith("Network.")
+  )
+    return;
+  const { fields, origin, path } = p.options;
+  const id = e.requestId;
+  const item = p.pending.get(id);
+  if (event === "Network.requestWillBeSent") {
+    if (item) {
+      item.row.state = "redirect";
+      p.pending.delete(id);
+    }
+    if (
+      e.redirectResponse ||
+      e.frameId !== p.frame ||
+      e.loaderId !== p.loader ||
+      !["Fetch", "XHR"].includes(e.type)
+    )
+      return;
+    const url = new URL(e.request.url);
+    if (url.origin !== origin || url.pathname !== path) return;
+    if (p.rows.length >= 10) {
+      p.overflow = true;
+      return;
+    }
+    const method = e.request.method;
+    const row = {
+      state: "pending",
+      method: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].includes(method)
+        ? method
+        : "other",
+      fields: {
+        ...classify(fields, "query", Object.fromEntries(url.searchParams)),
+        ...(e.request.hasPostData
+          ? jsonTypes(fields, "body", e.request.postData)
+          : classify(fields, "body", {})),
+      },
+    };
+    p.rows.push(row);
+    p.pending.set(id, { row, start: e.timestamp });
+    return;
+  }
+  if (!item) return;
+  const { row, start } = item;
+  if (event === "Network.responseReceived") {
+    row.status = e.response.status;
+    item.json = /[/+]json$/i.test(e.response.mimeType);
+    return;
+  }
+  if (!["Network.loadingFinished", "Network.loadingFailed"].includes(event))
+    return;
+  row.ms = Math.round((e.timestamp - start) * 1000);
+  const failed = event === "Network.loadingFailed";
+  let types = classify(fields, "response", null, false);
+  if (
+    !failed &&
+    item.json &&
+    Object.keys(types).length &&
+    e.encodedDataLength <= 262144
+  ) {
+    try {
+      const result = await chrome.debugger.sendCommand(
+        p.dest,
+        "Network.getResponseBody",
+        { requestId: id },
+      );
+      if (!result.base64Encoded)
+        types = jsonTypes(fields, "response", result.body);
+    } catch {}
+  }
+  if (probe !== p || p.pending.get(id) !== item) return;
+  Object.assign(row.fields, types);
+  row.state = failed ? "failed" : "finished";
+  p.pending.delete(id);
+});

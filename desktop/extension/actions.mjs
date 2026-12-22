@@ -24,6 +24,46 @@ export function validate(c) {
     !(Number.isSafeInteger(c.tab) && c.tab > 0)
   )
     throw Error("请选择标签页");
+  if (c.diagnose !== undefined) {
+    const d = c.diagnose;
+    if (
+      c.action !== "snapshot" ||
+      c.structure !== undefined ||
+      !d ||
+      typeof d !== "object" ||
+      !["start", "read", "stop"].includes(d.op)
+    )
+      throw Error("诊断参数无效");
+    if (d.op === "start") {
+      if (
+        typeof d.origin !== "string" ||
+        !/^https?:/.test(d.origin) ||
+        new URL(d.origin).origin !== d.origin ||
+        typeof d.path !== "string" ||
+        !/^\/[a-zA-Z0-9._/-]{1,200}$/.test(d.path) ||
+        d.path.includes("//") ||
+        new URL(d.path, d.origin).pathname !== d.path ||
+        !d.fields ||
+        typeof d.fields !== "object" ||
+        Array.isArray(d.fields) ||
+        Object.keys(d.fields).length > 24 ||
+        !Object.keys(d.fields).length
+      )
+        throw Error("请指定同源接口和预期字段");
+      for (const [key, type] of Object.entries(d.fields))
+        if (
+          !/^(query|body|response)(\.[a-zA-Z0-9_-]{1,40}){1,6}$/.test(key) ||
+          /token|password|cookie|secret|authorization|credential|session|__proto__|constructor|prototype/i.test(
+            key,
+          ) ||
+          !["string", "boolean", "number", "object", "array", "null"].includes(
+            type,
+          )
+        )
+          throw Error("诊断字段无效");
+    } else if (typeof d.id !== "string" || !/^[a-f0-9-]{36}$/.test(d.id))
+      throw Error("诊断编号无效");
+  }
   if (c.structure !== undefined) {
     const s = c.structure;
     if (

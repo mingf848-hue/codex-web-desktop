@@ -12,6 +12,12 @@ import { actions, validate } from "./extension/actions.mjs";
 const site = () =>
   createServer((req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (req.url.startsWith("/fixture?")) {
+      res.setHeader("Content-Type", "application/json");
+      return res.end(
+        JSON.stringify({ data: { ok: true, value: "privateExample" } }),
+      );
+    }
     if (req.url === "/search")
       return res.end(
         '<form action="/results"><input name="q" aria-label="搜索"></form>',
@@ -56,7 +62,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.8",
+    "1.0.9",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -173,6 +179,64 @@ try {
   assert.equal(await a.textContent("button"), "Try");
   console.log("Same-origin navigation and cross-origin stop passed");
   await a.goto(url(one));
+  const diag = (diagnose) => cmd({ action: "snapshot", tab, diagnose });
+  const start = {
+    op: "start",
+    origin: url(one),
+    path: "/fixture",
+    fields: {
+      "body.item": "number",
+      "query.kind": "string",
+      "response.data.ok": "boolean",
+      "response.data.absent": "number",
+    },
+  };
+  await assert.rejects(diag({ ...start, origin: url(two) }), /来源/);
+  assert.throws(() =>
+    validate({
+      action: "snapshot",
+      tab,
+      diagnose: { ...start, fields: { "body.token": "string" } },
+    }),
+  );
+  const { id } = await diag(start);
+  const read = () => diag({ op: "read", id });
+  assert.equal((await read()).count, 0);
+  await a.evaluate(() => {
+    document.querySelector("button").onclick = async () => {
+      await fetch("/fixture-other");
+      await (
+        await fetch("/fixture?kind=privateExample", {
+          method: "POST",
+          body: JSON.stringify({
+            item: "privateExample",
+            password: "privateExample",
+          }),
+        })
+      ).json();
+    };
+  });
+  const control = await cmd({ action: "snapshot", tab, light: true });
+  const { x: cx, y: cy } = control.controls[0];
+  await cmd({ action: "click", tab, frame: control.frame, x: cx, y: cy });
+  let report = await read();
+  for (let i = 0; i < 10 && (!report.count || report.pending); i++)
+    report = await read();
+  assert.equal(report.count, 1);
+  assert.equal(report.pending, 0);
+  const row = report.rows[0];
+  assert.equal(row.method, "POST");
+  assert.equal(row.status, 200);
+  assert(row.ms >= 0);
+  assert.equal(row.fields["body.item"].actual, "string");
+  assert.equal(row.fields["body.item"].match, false);
+  assert.equal(row.fields["query.kind"].match, true);
+  assert.equal(row.fields["response.data.ok"].match, true);
+  assert.equal(row.fields["response.data.absent"].actual, "missing");
+  assert(!JSON.stringify(report).includes("privateExample"));
+  await diag({ op: "stop", id });
+  await assert.rejects(read(), /失效/);
+  console.log("Schema diagnosis passed");
   const inspectTree = (structure) =>
     cmd({ action: "snapshot", tab, structure });
   await a.setContent(
