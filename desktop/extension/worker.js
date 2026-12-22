@@ -1464,13 +1464,60 @@ function bindingSummary(eye, handlerNames) {
     return d && Object.hasOwn(d, "value") ? d.value : undefined;
   };
   const keys = Object.getOwnPropertyNames(this);
-  const prop = (prefix) => {
-    const k = keys.find((k) => k.startsWith(prefix));
-    return k ? read(this, k) : undefined;
+  // Distinguish a missing key from an accessor or ambiguous renderer.
+  // Do not join host and fiber data from unrelated React roots.
+  const findBinding = (modern, legacy, modernKind, legacyKind) => {
+    let kind = "missing",
+      value,
+      suffix,
+      status = "missing";
+    for (const k of keys) {
+      const prefix = k.startsWith(modern)
+        ? modern
+        : k.startsWith(legacy)
+          ? legacy
+          : null;
+      if (!prefix) continue;
+      const d = Object.getOwnPropertyDescriptor(this, k);
+      if (kind !== "missing") return { kind: "multiple", status: "ambiguous" };
+      kind = prefix === modern ? modernKind : legacyKind;
+      suffix = k.slice(prefix.length);
+      if (!d || !Object.hasOwn(d, "value")) status = "accessor";
+      else if (!d.value || typeof d.value !== "object") status = "unavailable";
+      else {
+        value = d.value;
+        status = "ok";
+      }
+    }
+    return { kind, status, value, suffix };
   };
-  const host = prop("__reactProps$");
-  if (eye === true) return typeof read(host, "onClick") === "function";
-  const fiber = prop("__reactFiber$");
+  const h = findBinding(
+    "__reactProps$",
+    "__reactEventHandlers$",
+    "props",
+    "eventHandlers",
+  );
+  const f = findBinding(
+    "__reactFiber$",
+    "__reactInternalInstance$",
+    "fiber",
+    "internalInstance",
+  );
+  const host = h.value;
+  if (eye === true) {
+    const click = host && Object.getOwnPropertyDescriptor(host, "onClick");
+    return click && !Object.hasOwn(click, "value")
+      ? null
+      : typeof read(host, "onClick") === "function";
+  }
+  const mismatch = host && f.value && h.suffix !== f.suffix;
+  const fiber = mismatch ? null : f.value;
+  const diagnostic = {
+    hostKey: h.kind,
+    fiberKey: f.kind,
+    hostStatus: h.status,
+    fiberStatus: mismatch ? "ambiguous" : f.status,
+  };
   const key = eye === "element" ? null : this.getAttribute("data-row-key");
   const type = (v) =>
     v === undefined
@@ -1515,6 +1562,7 @@ function bindingSummary(eye, handlerNames) {
     };
   }
   const result = {
+    diagnostic,
     host: summary(record(host)),
     fiber: !!fiber,
     current: null,
@@ -1569,14 +1617,23 @@ function bindingSummary(eye, handlerNames) {
       if (!Object.hasOwn(d, "value")) return "unknown";
       return d.value === undefined ? "undefined" : type(d.value);
     };
+    const handlers = host ? [] : null;
+    let handlerStatus = h.status;
+    if (host)
+      for (const k of handlerNames) {
+        const descriptor = Object.getOwnPropertyDescriptor(host, k);
+        if (!descriptor) continue;
+        if (!Object.hasOwn(descriptor, "value")) handlerStatus = "accessor";
+        else if (typeof descriptor.value === "function") handlers.push(k);
+      }
     const summary = {
+      diagnostic,
+      handlerStatus,
+      handlers,
       hostRecord: describe(host),
       currentRecord: "unknown",
       alternateRecord: "unknown",
       componentLevel: null,
-      handlers: host
-        ? handlerNames.filter((k) => typeof read(host, k) === "function")
-        : null,
     };
     if (!fiber) return summary;
     for (let n = 1, f = up(fiber); f && n <= 20; f = up(f), n++) {
@@ -1625,6 +1682,26 @@ function bindingSummary(eye, handlerNames) {
 
 // Rebuild a fixed schema at the extension boundary. Page objects are never
 // merged into the response, even if the page has replaced built-ins.
+function bindingMetadata(value, failure = "unknown") {
+  const status = (v) =>
+    ["ok", "missing", "accessor", "unavailable", "ambiguous"].includes(v)
+      ? v
+      : failure;
+  return {
+    hostKey: ["props", "eventHandlers", "multiple", "missing"].includes(
+      value?.hostKey,
+    )
+      ? value.hostKey
+      : "unknown",
+    fiberKey: ["fiber", "internalInstance", "multiple", "missing"].includes(
+      value?.fiberKey,
+    )
+      ? value.fiberKey
+      : "unknown",
+    hostStatus: status(value?.hostStatus),
+    fiberStatus: status(value?.fiberStatus),
+  };
+}
 function fixedBinding(value) {
   if (!value || typeof value !== "object") return null;
   const flag = (v) => (typeof v === "boolean" ? v : null);
@@ -1672,6 +1749,7 @@ function fixedBinding(value) {
   }
   const n = value.componentLevel;
   return {
+    ...bindingMetadata(value.diagnostic),
     host: summary(value.host),
     fiber: flag(value.fiber),
     current: summary(value.current),
@@ -1726,7 +1804,7 @@ const handlerNames =
   "Click DoubleClick ContextMenu PointerDown PointerUp PointerMove PointerOver PointerOut PointerEnter PointerLeave MouseDown MouseUp MouseMove MouseOver MouseOut MouseEnter MouseLeave TouchStart TouchEnd TouchMove KeyDown KeyUp Focus Blur Input BeforeInput Change Submit Reset Scroll Wheel DragStart DragOver Drop DragEnd Toggle"
     .split(" ")
     .flatMap((n) => ["on" + n, "on" + n + "Capture"]);
-function fixedElementReact(value) {
+function fixedElementReact(value, failure) {
   const kind = (v) =>
     [
       "missing",
@@ -1745,6 +1823,11 @@ function fixedElementReact(value) {
       : "unknown";
   const level = value?.componentLevel;
   return {
+    ...bindingMetadata(value?.diagnostic, failure),
+    handlerStatus:
+      value?.handlerStatus === "accessor"
+        ? "accessor"
+        : bindingMetadata(value?.diagnostic, failure).hostStatus,
     handlers: Array.isArray(value?.handlers)
       ? handlerNames.filter((k) => value.handlers.includes(k))
       : "unknown",
@@ -1816,14 +1899,29 @@ async function nodeReport(run, executionContextId, structure) {
           );
         else level.nativeClick = listeners.some((l) => l.type === "click");
       }
-      const out = await call(object.objectId, bindingSummary, {
-        arguments: [
-          { value: eye },
-          { value: eye === "element" ? handlerNames : [] },
-        ],
-        returnByValue: true,
-        throwOnSideEffect: true,
-      });
+      const { result: out, exceptionDetails } = await run(
+        "Runtime.callFunctionOn",
+        {
+          objectId: object.objectId,
+          objectGroup,
+          functionDeclaration: bindingSummary.toString(),
+          arguments: [
+            { value: eye },
+            { value: eye === "element" ? handlerNames : [] },
+          ],
+          returnByValue: true,
+          throwOnSideEffect: true,
+        },
+      );
+      if (exceptionDetails || (!out?.value && eye !== true)) {
+        const failure =
+          exceptionDetails?.exception?.className === "EvalError" &&
+          /side.effect/i.test(exceptionDetails.exception.description || "")
+            ? "sideEffectBlocked"
+            : "evaluationFailed";
+        if (eye === "element") return fixedElementReact(null, failure);
+        return eye ? null : bindingMetadata(null, failure);
+      }
       if (eye === "element") return fixedElementReact(out.value);
       return eye
         ? typeof out.value === "boolean"
@@ -1841,7 +1939,7 @@ async function nodeReport(run, executionContextId, structure) {
             level,
           );
         } catch {
-          level.react = fixedElementReact(null);
+          level.react = fixedElementReact(null, "inspectionFailed");
         }
       }
       report.scrollLevels = [];

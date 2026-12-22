@@ -63,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.13",
+    "1.0.14",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -616,6 +616,122 @@ try {
     assert(!["clicked", "getter"].includes(await a.title()));
     console.log("React current and alternate passed");
   }
+  for (const [fixture, hostKey, fiberKey] of [
+    [process.env.REACT16_FIXTURE, "eventHandlers", "internalInstance"],
+    [process.env.REACT_FIXTURE, "props", "fiber"],
+  ]) {
+    if (!fixture) continue;
+    await a.goto(url(one));
+    await a.setContent('<div id="compat-test"></div>');
+    for (const pkg of ["react", "react-dom"])
+      await a.addScriptTag({
+        path: fixture + "/" + pkg + "/umd/" + pkg + ".production.min.js",
+      });
+    await a.evaluate(() => {
+      window.touches = 0;
+      const h = React.createElement,
+        mark = () => {
+          window.touches++;
+        };
+      function Row({ record }) {
+        return h(
+          "tr",
+          { "data-row-key": String(record.id) },
+          h(
+            "td",
+            null,
+            h("input", { onChange: mark, onFocus: mark }),
+            h(
+              "button",
+              { onClick: mark },
+              h(
+                "span",
+                { className: "anticon-eye", onMouseEnter: mark },
+                "test",
+              ),
+            ),
+          ),
+        );
+      }
+      for (let pass = 0; pass < 2; pass++)
+        ReactDOM.render(
+          h(
+            "table",
+            null,
+            h(
+              "tbody",
+              null,
+              Array.from({ length: 9 }, (_, i) =>
+                h(Row, {
+                  key: i,
+                  record: { id: i + pass, siteId: "privateMarker" },
+                }),
+              ),
+            ),
+          ),
+          document.querySelector("#compat-test"),
+        );
+    });
+    const tested = await checkTable("table");
+    assert.equal(tested.rows.length, 9);
+    for (const r of tested.rows) {
+      assert.equal(r.react.hostKey, hostKey);
+      assert.equal(r.react.fiberKey, fiberKey);
+      assert.equal(r.react.fiber, true);
+      assert.equal(r.react.host.hasRecord, false);
+      assert.equal(r.react.current.id.matchesKey, true);
+      assert.equal(r.react.alternate.id.matchesKey, false);
+      assert.equal(r.eye.levels[1].reactClick, true);
+    }
+    for (const [tag, event] of [
+      ["input", "onChange"],
+      ["button", "onClick"],
+      ["span", "onMouseEnter"],
+    ]) {
+      const result = await element("tr:nth-child(1) " + tag);
+      const meta = result.levels[0].react;
+      assert.equal(meta.hostKey, hostKey);
+      assert.equal(meta.fiberKey, fiberKey);
+      assert.equal(meta.handlerStatus, "ok");
+      assert(meta.handlers.includes(event));
+      assert.equal(meta.currentRecord, "object");
+      assert(!/privateMarker|__react/.test(JSON.stringify(result)));
+    }
+    assert.equal(await a.evaluate(() => window.touches), 0);
+    console.log(
+      hostKey,
+      "nine current + alternate rows, input/button/icon passed",
+    );
+  }
+  await a.goto(url(one));
+  await a.setContent("<button>test</button>");
+  assert.equal((await element("button")).levels[0].react.hostKey, "missing");
+  await a.evaluate(() => {
+    window.touches = 0;
+    const props = {
+      onFocus() {
+        window.touches++;
+      },
+    };
+    Object.defineProperty(props, "onClick", {
+      get() {
+        window.touches++;
+      },
+    });
+    const node = document.querySelector("button");
+    node.__reactEventHandlers$privateMarker = props;
+    Object.defineProperty(node, "__reactInternalInstance$privateMarker", {
+      get() {
+        window.touches++;
+      },
+    });
+  });
+  const guarded = (await element("button")).levels[0].react;
+  assert.equal(guarded.handlerStatus, "accessor");
+  assert.equal(guarded.fiberStatus, "accessor");
+  assert.deepEqual(guarded.handlers, ["onFocus"]);
+  assert.equal(await a.evaluate(() => window.touches), 0);
+  console.log("Accessor guard passed");
   console.log("Read-only table diagnostics passed");
   await a.setContent(
     '<main><button>Try</button><input value="secret"><div hidden id="hidden"></div></main>',
