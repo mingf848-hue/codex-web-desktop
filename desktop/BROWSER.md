@@ -1,6 +1,6 @@
-# Codex Web 远程操控 1.0.7
+# Codex Web 远程操控 1.0.8
 
-结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。仅支持主文档唯一匹配，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，不进入 iframe 和 Shadow DOM。
+结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
 用于单人自托管的 Codex Web。电脑仅需访问部署方的 HTTPS 服务器。反向代理须支持 /desktop/device 的 WebSocket 升级。仅在本机开发时使用 localhost 或 127.0.0.1 的 HTTP 服务。Codex 需要能够在服务所在容器运行 Node 命令并访问临时目录。
 
@@ -49,7 +49,7 @@
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.7.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.8.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

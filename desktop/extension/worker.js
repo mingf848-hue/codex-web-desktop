@@ -677,17 +677,72 @@ async function execute(c, session, expectedOrigin) {
 }
 
 function structureTree({ selector = "body", x, y, depth = 2 }) {
-  let root;
-  if (x !== undefined) root = document.elementFromPoint(x, y);
-  else {
-    let matches;
-    try {
-      matches = document.querySelectorAll(selector);
-    } catch {
-      return { error: "选择器无效" };
+  const contexts = new Map([[document, { x: 0, y: 0, sx: 1, sy: 1 }]]);
+  function enter(el) {
+    const frame = el.localName === "iframe";
+    const inner = frame ? el.contentDocument : el.shadowRoot;
+    if (!inner) return null;
+    if (!contexts.has(inner)) {
+      const base = contexts.get(el.getRootNode());
+      let next = { ...base, host: el };
+      if (frame) {
+        const box = el.getBoundingClientRect();
+        const sx = (base.sx * box.width) / (el.offsetWidth || 1);
+        const sy = (base.sy * box.height) / (el.offsetHeight || 1);
+        next = {
+          host: el,
+          sx,
+          sy,
+          x: base.x + box.left * base.sx + el.clientLeft * sx,
+          y: base.y + box.top * base.sy + el.clientTop * sy,
+        };
+      }
+      contexts.set(inner, next);
     }
-    if (matches.length > 1) return { error: "选择器匹配多个节点" };
-    root = matches[0];
+    return inner;
+  }
+  let root,
+    scope = document;
+  if (x !== undefined) {
+    root = document.elementFromPoint(x, y);
+    for (let i = 0; root && i < 12; i++) {
+      const inner = enter(root);
+      if (!inner) break;
+      const c = contexts.get(inner);
+      const hit = inner.elementFromPoint((x - c.x) / c.sx, (y - c.y) / c.sy);
+      if (!hit || hit.getRootNode() !== inner) break;
+      root = hit;
+    }
+  } else {
+    const parts = selector.split(">>>");
+    if (parts.length > 13) return { error: "嵌套层数过多" };
+    for (const part of parts) {
+      if (root) {
+        if (
+          !root.checkVisibility({
+            checkOpacity: true,
+            checkVisibilityCSS: true,
+          })
+        )
+          return { error: "未找到可见元素" };
+        scope = enter(root);
+        if (!scope) return { error: "无法进入该容器" };
+      }
+      let matches;
+      try {
+        matches = scope.querySelectorAll(part.trim());
+      } catch {
+        return { error: "选择器无效" };
+      }
+      if (matches.length !== 1)
+        return {
+          error: matches.length ? "选择器匹配多个节点" : "未找到可见元素",
+        };
+      root = matches[0];
+    }
+  }
+  function parentOf(el) {
+    return el.parentElement || contexts.get(el.getRootNode()).host;
   }
   let remaining = 80,
     scanned = 0,
@@ -703,12 +758,13 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
         if (++i > 5000) return {};
       parts.unshift(i);
     }
+    const scope = el.getRootNode();
+    const host = contexts.get(scope).host;
+    const outer = host && path(host).selector;
+    if (host && !outer) return {};
     const css =
-      "html" +
-      parts
-        .slice(1)
-        .map((i) => ">:nth-child(" + i + ")")
-        .join("");
+      (outer ? outer + " >>> " : "") +
+      parts.map((i) => ":nth-child(" + i + ")").join(">");
     const value = {
       selector: css.length <= 1024 ? css : undefined,
       xpath: parts.map((i) => "/*[" + i + "]").join(""),
@@ -717,6 +773,7 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
     return value;
   }
   function describe(el) {
+    const c = contexts.get(el.getRootNode());
     const r = el.getBoundingClientRect(),
       style = getComputedStyle(el);
     if (
@@ -740,7 +797,20 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
       className: (el.getAttribute("class") || "").slice(0, 160),
       role: el.getAttribute("role")?.slice(0, 40),
       ...path(el),
-      rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+      boundary:
+        el.localName === "iframe"
+          ? el.contentDocument
+            ? "iframe"
+            : "inaccessible"
+          : el.shadowRoot
+            ? "shadow"
+            : undefined,
+      rect: {
+        x: c.x + r.x * c.sx,
+        y: c.y + r.y * c.sy,
+        width: r.width * c.sx,
+        height: r.height * c.sy,
+      },
       style: {
         display,
         position,
@@ -755,12 +825,13 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
     const node = describe(el);
     if (!node) return null;
     remaining--;
+    const container = enter(el) || el;
     if (!level) {
-      node.expandable = !!el.firstElementChild;
+      node.expandable = !!container.firstElementChild;
       return node;
     }
     node.children = [];
-    for (const child of el.children) {
+    for (const child of container.children) {
       if (!remaining || ++scanned > 500) {
         truncated = true;
         break;
@@ -773,8 +844,8 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
   const tree = root && visit(root, depth);
   if (!tree) return { error: "未找到可见元素" };
   const ancestors = [];
-  let parent = root.parentElement;
-  for (let i = 0; parent && i < 12; i++, parent = parent.parentElement) {
+  let parent = parentOf(root);
+  for (let i = 0; parent && i < 12; i++, parent = parentOf(parent)) {
     const item = describe(parent);
     if (item) ancestors.unshift(item);
   }

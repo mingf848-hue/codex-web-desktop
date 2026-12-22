@@ -56,7 +56,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.7",
+    "1.0.8",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -193,6 +193,59 @@ try {
   await assert.rejects(inspectTree({ selector: "aside" }), /未找到/);
   assert.throws(() =>
     validate({ action: "snapshot", tab, structure: { depth: 6 } }),
+  );
+  await a.setContent(
+    '<iframe srcdoc="<div id=host></div>"></iframe><iframe id="other" src="' +
+      url(two) +
+      '"></iframe>',
+  );
+  await a.evaluate(() => {
+    const host = document
+      .querySelector("iframe")
+      .contentDocument.querySelector("#host");
+    host.attachShadow({ mode: "open" }).innerHTML =
+      '<button id="inner">test</button>';
+  });
+  await assert.rejects(inspectTree({ selector: "iframe" }), /匹配多个节点/);
+  const inside = (
+    await inspectTree({
+      selector: "body > iframe:nth-child(1) >>> #host >>> button",
+    })
+  ).structure;
+  assert.equal(inside.tree.id, "inner");
+  assert(inside.ancestors.some((n) => n.boundary === "iframe"));
+  assert.equal(
+    (await inspectTree({ selector: inside.tree.selector })).structure.tree.id,
+    "inner",
+  );
+  const point = inside.tree.rect;
+  assert.equal(
+    (
+      await inspectTree({
+        x: Math.round(point.x + 5),
+        y: Math.round(point.y + 5),
+      })
+    ).structure.tree.id,
+    "inner",
+  );
+  assert.equal(
+    (await inspectTree({ selector: "#other" })).structure.tree.boundary,
+    "inaccessible",
+  );
+  await assert.rejects(
+    inspectTree({ selector: "#other >>> body" }),
+    /无法进入/,
+  );
+  const branch = (
+    await inspectTree({ selector: "iframe:nth-child(1)", depth: 5 })
+  ).structure.tree;
+  assert(JSON.stringify(branch).includes('"inner"'));
+  await a.evaluate(
+    () => (document.querySelector("iframe").style.opacity = "0"),
+  );
+  await assert.rejects(
+    inspectTree({ selector: inside.tree.selector }),
+    /未找到/,
   );
   await a.goto(url(one));
   const snap = () => cmd({ action: "snapshot", tab });
