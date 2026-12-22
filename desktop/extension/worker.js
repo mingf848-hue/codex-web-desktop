@@ -1529,7 +1529,16 @@ function bindingSummary(eye, handlerNames) {
           : typeof v;
   const comparable = (v) =>
     typeof v === "string" || typeof v === "bigint" || Number.isSafeInteger(v);
-  function identity(v) {
+  function shape(v) {
+    if (type(v) !== "object") return null;
+    if (Object.hasOwn(v, "c") && Object.hasOwn(v, "e") && Object.hasOwn(v, "s"))
+      return "ces";
+    if (Object.hasOwn(v, "digits")) return "digits";
+    if (Object.hasOwn(v, "d") && Object.hasOwn(v, "e") && Object.hasOwn(v, "s"))
+      return "des";
+    return "other";
+  }
+  function identity(v, compare) {
     return {
       type: type(v),
       numberKind:
@@ -1542,17 +1551,19 @@ function bindingSummary(eye, handlerNames) {
               : Number.isSafeInteger(v)
                 ? "safeInteger"
                 : "unsafeInteger",
-      matchesKey: key !== null && comparable(v) ? String(v) === key : null,
+      shape: shape(v),
+      matchesKey:
+        compare && key !== null && comparable(v) ? String(v) === key : null,
     };
   }
   const record = (props) => read(props, "record");
   const present = (v) => type(v) === "object";
-  function summary(v) {
+  function summary(v, compare = true) {
     if (!present(v)) return { hasRecord: false };
     return {
       hasRecord: true,
-      id: identity(read(v, "id")),
-      memberId: identity(read(v, "memberId")),
+      id: identity(read(v, "id"), compare),
+      memberId: identity(read(v, "memberId"), compare),
       siteId: type(read(v, "siteId")),
       status: type(read(v, "status")),
       createdAt: type(read(v, "createdAt")),
@@ -1574,41 +1585,131 @@ function bindingSummary(eye, handlerNames) {
   const alt = (f) => read(f, "alternate");
   const up = (f) => read(f, "return");
   const props = (f) => read(f, "memoizedProps");
-  // Identify the mounted branch from the root, including shared child lists.
-  function current(start) {
-    let a = start,
-      b = alt(start);
-    for (let n = 0; n < 100 && a; n++) {
-      const parent = up(a);
-      if (!parent) {
-        if (read(a, "tag") !== 3) return null;
-        const mounted = read(read(a, "stateNode"), "current");
-        return mounted === a ? start : b && mounted === b ? alt(start) : null;
+  // Candidates use the host's own links, regardless of root resolution.
+  const node = this;
+  function candidate(branch) {
+    if (!branch || typeof branch !== "object") return null;
+    const state = read(branch, "stateNode"),
+      memo = props(branch);
+    const out = {
+      stateNodeMatch: state == null ? null : state === node,
+      propsMatch: !host || memo == null ? null : memo === host,
+      recordLevel: null,
+      recordType: null,
+      record: null,
+      stop: "depthLimit",
+    };
+    let cursor = branch;
+    for (let n = 1; n <= 64; n++) {
+      const next = up(cursor);
+      if (!next) {
+        out.stop = "end";
+        break;
       }
+      if (next === cursor || next === branch) {
+        out.stop = "cycle";
+        break;
+      }
+      cursor = next;
+      const tag = read(cursor, "tag");
       if (
-        b &&
-        (parent === up(b) ||
-          read(parent, "child") === read(alt(parent), "child"))
+        [3, 4, 5, 6, 26, 27].includes(tag) ||
+        typeof read(cursor, "type") === "string"
       ) {
-        let child = read(parent, "child");
-        for (let i = 0; child && i < 200; i++, child = read(child, "sibling")) {
-          if (child === a || child === b) {
-            if (
-              parent === up(b) &&
-              alt(parent) &&
-              read(parent, "child") !== read(alt(parent), "child")
-            )
-              return null;
-            return child === a ? start : alt(start);
-          }
-        }
-        return null;
+        out.stop = "boundary";
+        break;
       }
-      a = parent;
-      b = alt(a);
+      const data = props(cursor);
+      if (!data || typeof data !== "object") continue;
+      const own = Object.getOwnPropertyDescriptor(data, "record");
+      if (!own) continue;
+      out.recordLevel = n;
+      if (!Object.hasOwn(own, "value")) {
+        out.stop = "accessor";
+        break;
+      }
+      out.stop = "record";
+      out.recordType = own.value === undefined ? "undefined" : type(own.value);
+      out.record = summary(own.value, false);
+      break;
     }
+    return out;
+  }
+  const twin = alt(fiber);
+  diagnostic.candidates = {
+    attached: candidate(fiber),
+    alternate: candidate(twin),
+  };
+  diagnostic.rootStatus = !fiber
+    ? mismatch
+      ? "rendererMismatch"
+      : "noFiber"
+    : "notChecked";
+  diagnostic.rootLevel = null;
+  function unresolved(reason) {
+    diagnostic.rootStatus = reason;
     return null;
   }
+  // A shared return pointer does not imply that both branches are mounted.
+  // Trace membership in both child lists, then require a matching root.current.
+  function position(parent, a, b) {
+    let child = read(parent, "child"),
+      found = 0;
+    for (let i = 0; child && i < 200; i++, child = read(child, "sibling")) {
+      if (child === a || child === b) {
+        if (found) return -1;
+        found = child === a ? 1 : 2;
+      }
+    }
+    return child ? -1 : found;
+  }
+  function current(start, level) {
+    diagnostic.rootLevel = level;
+    let a = start,
+      b = alt(start),
+      left = start,
+      right = b,
+      fixed = null;
+    for (let depth = 0; depth < 100; depth++) {
+      if (b && b === a) return unresolved("cycle");
+      if (b && alt(b) !== a) return unresolved("alternateMismatch");
+      const parent = up(a);
+      if (!parent) {
+        if (read(a, "tag") !== 3) return unresolved("disconnected");
+        const mounted = read(read(a, "stateNode"), "current");
+        if (!mounted) return unresolved("rootUnavailable");
+        if (mounted !== a && mounted !== b) return unresolved("rootMismatch");
+        const chosen = fixed || (mounted === a ? left : right);
+        if (!chosen) return unresolved("branchUnavailable");
+        diagnostic.rootStatus = "resolved";
+        return chosen;
+      }
+      const other = alt(parent);
+      if (parent === a) return unresolved("cycle");
+      if (
+        b &&
+        (up(b) === parent ||
+          (other && read(parent, "child") === read(other, "child")))
+      ) {
+        const first = position(parent, a, b),
+          second = other ? position(other, a, b) : 0;
+        if (first < 0 || second < 0) return unresolved("childAmbiguous");
+        if (!first || (other && !second)) return unresolved("childMissing");
+        if (first === second || !other) {
+          if (!fixed) fixed = first === 1 ? left : right;
+          if (!fixed) return unresolved("branchUnavailable");
+        } else if (first === 2 || second === 1) {
+          const tmp = left;
+          left = right;
+          right = tmp;
+        }
+      } else if (b && up(b) !== other) return unresolved("parentMismatch");
+      a = parent;
+      b = other;
+    }
+    return unresolved("depthLimit");
+  }
+  if (fiber) current(fiber, 0);
   if (eye === "element") {
     const describe = (props) => {
       if (!props) return "unknown";
@@ -1642,7 +1743,7 @@ function bindingSummary(eye, handlerNames) {
         break;
       }
       if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
-      const mounted = current(f);
+      const mounted = current(f, n);
       if (!mounted) return summary;
       const left = describe(props(mounted)),
         right = alt(mounted) ? describe(props(alt(mounted))) : "missing";
@@ -1658,7 +1759,7 @@ function bindingSummary(eye, handlerNames) {
     if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
     if (!present(record(props(f))) && !present(record(props(alt(f))))) continue;
     result.componentLevel = level;
-    const mounted = current(f);
+    const mounted = current(f, level);
     if (!mounted) break;
     const a = record(props(mounted)),
       b = record(props(alt(mounted)));
@@ -1723,6 +1824,9 @@ function fixedBinding(value) {
   const id = (v) => ({
     type: type(v?.type),
     matchesKey: flag(v?.matchesKey),
+    shape: ["ces", "des", "digits", "other"].includes(v?.shape)
+      ? v.shape
+      : null,
     numberKind: [
       "nonFinite",
       "fractional",
@@ -1747,9 +1851,65 @@ function fixedBinding(value) {
       status: type(s.status),
     };
   }
+  function candidate(c) {
+    if (!c || typeof c !== "object") return null;
+    return {
+      stateNodeMatch: flag(c.stateNodeMatch),
+      propsMatch: flag(c.propsMatch),
+      recordLevel:
+        Number.isInteger(c.recordLevel) &&
+        c.recordLevel >= 1 &&
+        c.recordLevel <= 64
+          ? c.recordLevel
+          : null,
+      recordType:
+        c.recordType === "undefined" ? "undefined" : type(c.recordType),
+      record: summary(c.record),
+      stop: [
+        "depthLimit",
+        "end",
+        "cycle",
+        "boundary",
+        "accessor",
+        "record",
+      ].includes(c.stop)
+        ? c.stop
+        : "unknown",
+    };
+  }
+  const d = value.diagnostic;
+  const rootStatus = [
+    "resolved",
+    "rendererMismatch",
+    "noFiber",
+    "notChecked",
+    "disconnected",
+    "rootUnavailable",
+    "rootMismatch",
+    "branchUnavailable",
+    "cycle",
+    "alternateMismatch",
+    "childAmbiguous",
+    "childMissing",
+    "parentMismatch",
+    "depthLimit",
+  ].includes(d?.rootStatus)
+    ? d.rootStatus
+    : "unknown";
+  const candidates = {
+    attached: candidate(d?.candidates?.attached),
+    alternate: candidate(d?.candidates?.alternate),
+  };
+  const rootLevel =
+    Number.isInteger(d?.rootLevel) && d.rootLevel >= 0 && d.rootLevel <= 20
+      ? d.rootLevel
+      : null;
   const n = value.componentLevel;
   return {
     ...bindingMetadata(value.diagnostic),
+    rootStatus,
+    rootLevel,
+    candidates,
     host: summary(value.host),
     fiber: flag(value.fiber),
     current: summary(value.current),
@@ -1822,8 +1982,12 @@ function fixedElementReact(value, failure) {
       ? v
       : "unknown";
   const level = value?.componentLevel;
+  const evidence = fixedBinding(value);
   return {
     ...bindingMetadata(value?.diagnostic, failure),
+    rootStatus: evidence?.rootStatus ?? "unknown",
+    rootLevel: evidence?.rootLevel ?? null,
+    candidates: evidence?.candidates ?? null,
     handlerStatus:
       value?.handlerStatus === "accessor"
         ? "accessor"

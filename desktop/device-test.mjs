@@ -63,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.14",
+    "1.0.15",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -678,6 +678,17 @@ try {
       assert.equal(r.react.hostKey, hostKey);
       assert.equal(r.react.fiberKey, fiberKey);
       assert.equal(r.react.fiber, true);
+      const sides = [r.react.candidates.attached, r.react.candidates.alternate];
+      assert(
+        sides.every(
+          (side) =>
+            side.stateNodeMatch &&
+            side.recordLevel === 1 &&
+            side.record.id.numberKind === "safeInteger",
+        ),
+      );
+      assert.equal(sides.filter((side) => side.propsMatch).length, 1);
+      assert.equal(r.react.rootStatus, "resolved");
       assert.equal(r.react.host.hasRecord, false);
       assert.equal(r.react.current.id.matchesKey, true);
       assert.equal(r.react.alternate.id.matchesKey, false);
@@ -732,6 +743,146 @@ try {
   assert.deepEqual(guarded.handlers, ["onFocus"]);
   assert.equal(await a.evaluate(() => window.touches), 0);
   console.log("Accessor guard passed");
+  // No live page data: emulate both branches and a deliberately detached root.
+  await a.goto(url(one));
+  await a.setContent("<table><tbody><tr><td>sample</td></tr></tbody></table>");
+  await a.evaluate(() => {
+    window.touches = 0;
+    const fail = () => {
+      window.touches++;
+      throw Error("not callable");
+    };
+    const decimal = { e: 1, s: 1, toString: fail, valueOf: fail };
+    Object.defineProperty(decimal, "c", { get: fail });
+    const first = {
+      id: decimal,
+      memberId: { digits: [], toString: fail },
+      siteId: "privateMarker",
+      status: 1,
+      createdAt: null,
+      isSensitive: false,
+      isTop: false,
+      isSpec: 1,
+    };
+    const second = { id: 123456789012345678901n, memberId: 9007199254740992 };
+    function pair(x, y) {
+      x.alternate = y;
+      y.alternate = x;
+    }
+    const rootState = {};
+    const root = { tag: 3, stateNode: rootState },
+      rootAlt = { tag: 3, stateNode: rootState };
+    pair(root, rootAlt);
+    for (const tag of ["tr", "td"]) {
+      const el = document.querySelector(tag);
+      const p = {},
+        q = {};
+      const leftParent = { tag: 5, return: root },
+        rightParent = { tag: 5, return: rootAlt };
+      pair(leftParent, rightParent);
+      root.child = leftParent;
+      rootAlt.child = rightParent;
+      const left = {
+        tag: 0,
+        return: leftParent,
+        memoizedProps: { record: first },
+      };
+      const right = {
+        tag: 0,
+        return: leftParent,
+        memoizedProps: { record: second },
+      };
+      pair(left, right);
+      leftParent.child = left;
+      rightParent.child = right;
+      const x = { tag: 5, return: left, stateNode: el, memoizedProps: p };
+      const y = { tag: 5, return: right, stateNode: el, memoizedProps: q };
+      pair(x, y);
+      el.__reactInternalInstance$test = x;
+      el.__reactEventHandlers$test = q;
+    }
+  });
+  const detached = await checkTable("table");
+  const singleCell = await element("td");
+  for (const r of [
+    detached.rows[0].react,
+    singleCell.levels[0].react,
+    singleCell.levels[1].react,
+  ]) {
+    assert.equal(r.rootStatus, "rootUnavailable");
+    const { attached, alternate } = r.candidates;
+    assert.equal(attached.stateNodeMatch, true);
+    assert.equal(alternate.stateNodeMatch, true);
+    assert.equal(attached.propsMatch, false);
+    assert.equal(alternate.propsMatch, true);
+    assert.equal(attached.recordLevel, 1);
+    assert.equal(attached.record.id.shape, "ces");
+    assert.equal(attached.record.memberId.shape, "digits");
+    assert.equal(attached.record.siteId, "string");
+    assert.equal(alternate.record.id.type, "bigint");
+    assert.equal(alternate.record.memberId.numberKind, "unsafeInteger");
+    assert(
+      !/privateMarker|123456789012|90071992547|toString|valueOf/.test(
+        JSON.stringify(r),
+      ),
+    );
+  }
+  assert.equal(detached.rows[0].react.current, null);
+  assert.equal(detached.rows[0].react.alternate, null);
+  await a.evaluate(() => {
+    const x = document.querySelector("tr").__reactInternalInstance$test;
+    const root = x.return.return.return;
+    root.stateNode.current = root.alternate;
+    const cell = document.querySelector("td").__reactInternalInstance$test;
+    cell.return = {
+      tag: 5,
+      return: cell.return,
+      memoizedProps: { record: {} },
+    };
+    cell.alternate.stateNode = document.body;
+    Object.defineProperty(cell.alternate.return.memoizedProps, "record", {
+      get() {
+        window.touches++;
+      },
+    });
+  });
+  const resolved = (await checkTable("tr")).rows[0].react;
+  assert.equal(resolved.rootStatus, "resolved");
+  assert.equal(resolved.current.id.type, "bigint");
+  assert.equal(resolved.alternate.id.shape, "ces");
+  const stopped = (await element("td")).levels[0].react.candidates;
+  assert.equal(stopped.attached.stop, "boundary");
+  assert.equal(stopped.attached.record, null);
+  assert.equal(stopped.alternate.stop, "accessor");
+  assert.equal(stopped.alternate.stateNodeMatch, false);
+  assert.equal(await a.evaluate(() => window.touches), 0);
+  await a.evaluate(() => {
+    const branch = document.querySelector("tr").__reactInternalInstance$test;
+    branch.return.return.alternate.child = null;
+    const cell = document.querySelector("td").__reactInternalInstance$test;
+    cell.return = {
+      tag: 11,
+      memoizedProps: Object.create({ record: {} }),
+      return: {
+        tag: 14,
+        memoizedProps: {
+          record: { id: 1, memberId: "privateMarker", isSpec: false },
+        },
+      },
+    };
+  });
+  const uncertain = (await checkTable("tr")).rows[0].react;
+  assert.equal(uncertain.rootStatus, "childMissing");
+  assert.equal(uncertain.current, null);
+  assert.equal(uncertain.candidates.alternate.propsMatch, true);
+  const inherited = (await element("td")).levels[0].react.candidates.attached;
+  assert.equal(inherited.recordLevel, 2);
+  assert.equal(inherited.record.memberId.type, "string");
+  assert.equal(inherited.record.isSpec, "boolean");
+  assert(!JSON.stringify(inherited).includes("privateMarker"));
+  console.log(
+    "Detached root, shared parent, independent row/cell candidates and accessor guard passed",
+  );
   console.log("Read-only table diagnostics passed");
   await a.setContent(
     '<main><button>Try</button><input value="secret"><div hidden id="hidden"></div></main>',

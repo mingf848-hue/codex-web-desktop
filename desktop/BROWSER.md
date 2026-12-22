@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.14
+# Codex Web 远程操控 1.0.15
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -34,6 +34,28 @@ CSS 沿用结构查询的受限语法，包括标签、类、ID、子代、后�
 - react.hostRecord、currentRecord、alternateRecord 仅给出 record 的类型、missing 或 unknown。componentLevel 为向上查找的 React 层数，最多 20 层。只看自有数据属性，不调用访问器。React 私有结构随版本变化，其他框架仍可用 DOM 和原生事件检查。
 - ownership 开启后，row 和 table 分别是最近的 tr、ARIA row 或带 data-row-key 的容器，以及 table、ARIA grid、treegrid 或 table 的层号。keyKind 只表示键类别。无表格的按钮、列表、链接、弹窗和普通容器也可单独检查。
 - 不支持跨域框架内部、封闭影子树内部、浏览器原生界面或画布像素内的虚拟控件。不接受自定义字段和脚本。通用查询不返回截图或操作帧。原有普通结构、表格及网络诊断命令保持独立。
+
+## 宿主绑定候选与 root 判定
+
+无需新增权限或命令。登录后下载 [当前部署的扩展 ZIP](/desktop/extension.zip)，覆盖并重新加载扩展，重新配对后确认版本。用下列方式一次检查表格行，或单独检查任意可见单元格、图标、按钮等元素。替换示例来源和活动标签编号。
+
+```json
+{"action":"snapshot","tab":123,"origin":"https://example.org","table":true,"structure":{"selector":"main table"}}
+```
+
+```json
+{"action":"snapshot","tab":123,"element":{"origin":"https://example.org"},"structure":{"selector":"main table > tbody > tr:nth-child(1) > td:nth-child(2)"}}
+```
+
+表格行查看 structure.rows[i].react。单元格和任意元素查看 structure.levels[0].react，其余层对应祖先。两种结果均可按以下顺序读取。
+
+1. 先核对 hostStatus、fiberStatus。candidates.attached 表示宿主节点挂接的 Fiber，candidates.alternate 表示它的配对分支。缺失分支返回 null。两侧都不代表已确认的当前渲染。
+2. stateNodeMatch 比较分支 stateNode 与所选 DOM 节点的引用。propsMatch 比较同一渲染器的 memoizedProps 与宿主 props 引用。null 表示证据不足。即使只有一侧两个标记均为真，也不能单独据此认定为当前分支。
+3. 每侧独立沿自己的 return 检查最近的 memoizedProps 自有 record，跳过继承项。recordLevel 从 1 开始，最多 64 层，遇到下一个宿主、根或 portal 即停止。stop 取 record、boundary、accessor、end、cycle 或 depthLimit。recordType 是类型，record 为固定摘要。单元格不会越过 tr 借用行记录，需检查行时看对应祖先层。
+4. id 和 memberId 的 type 区分字符串、number、bigint、对象等。numberKind 区分 safeInteger、unsafeInteger、fractional 和 nonFinite。对象 shape 只检查自有键是否齐全，ces 对应 c/e/s，des 对应 d/e/s，digits 对应 digits，其余对象为 other。形状不证明库类型、整数性或精度。候选不转换 ID，不比对行键，matchesKey 为 null。siteId、createdAt、isSensitive、isTop、isSpec、status 仅给出类型。不调用访问器或对象的字符串转换方法。
+5. rootLevel 为根判定所针对的 Fiber 层级，0 表示宿主。rootStatus 为 resolved 时才有分支方向的确认结果，仍需检查相应的 current 或 currentRecord。candidates 与原有 current、alternate 分开读取。root 未决时保留候选，不填造已确认记录。
+
+rootStatus 未决分类包括 noFiber、rendererMismatch、disconnected、rootUnavailable、rootMismatch、branchUnavailable、alternateMismatch、parentMismatch、childMissing、childAmbiguous、cycle 和 depthLimit。分别对应缺少 Fiber、渲染器不一致、父链中断、根指针不可用、根指针无法对应、缺少候选方向、配对指针异常、父链不一致、子链缺少成员、子链冲突或超限、循环及深度超限。unknown 或检查失败时查看保护状态，不要据此推断记录不存在。React 内部结构可能随版本变化。
 
 ## React 兼容性和诊断状态
 
@@ -143,7 +165,7 @@ start、read 和 stop 的命令格式不变。每条 rows 记录新增固定的 
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.14.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.15.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。
