@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.11
+# Codex Web 远程操控 1.0.12
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -10,6 +10,30 @@
 4. 输入 @ 并按设备名搜索，选中后发出指令，例如“列出打开的标签页，切到测试页，截图并点击查询”。设备引用包含本次连接编号。重连后需重新选择。
 5. 配对后自动执行所有支持的浏览器操作，包括点击、拖动、输入、按键、导航和关闭标签页。扩展不再逐次询问。连接前请关闭无关和敏感页面。控制窗口显示最近操作。窗口尺寸、滚动位置或页面加载状态变化时需重新截图。超时或断线后先核对结果再重试。
 6. 需要停止时，点开扩展选择“立即断开”，或在网页版设备面板断开。退出浏览器、重载扩展、网络断线或服务重启后，需要重新配对。
+
+## 表格结构只读诊断
+
+登录后从 [下载远控扩展](/desktop/extension.zip) 获取当前部署的 ZIP。覆盖本机扩展目录、重新加载并重新配对，确认版本后再发命令。旧版本可能把请求当作普通 DOM 快照。使用当前仓库的 device-command.mjs，旧扩展没有返回表格结果时该命令会报错。
+
+仅对获授权的活动标签页按需使用。先用 tabs 确认 tab 和 origin，再提供唯一匹配可见 table 或 tr 的选择器。table 和 origin 位于命令顶层，structure 里只放 selector。例子中的来源和编号须替换。
+
+```json
+{"action":"snapshot","tab":123,"origin":"https://example.org","table":true,"structure":{"selector":"main table"}}
+```
+
+需要单行定位时可使用下例。nth-child 按 DOM 顺序从 1 开始。支持原有的同源 iframe 和开放 Shadow DOM 分段选择器。不要在选择器中填业务标识。
+
+```json
+{"action":"snapshot","tab":123,"origin":"https://example.org","table":true,"structure":{"selector":"main table > tbody > tr:nth-child(1)"}}
+```
+
+结果在 structure 中。表格模式只返回固定类别、类型、布尔标记、层级和计数。无截图、操作帧、实际行键、属性原文、字段值、备注或函数源码。不能指定额外探测字段或执行脚本。不会点击、滚动、展开或调用事件处理器。
+
+- parents 从近到远最多 10 层，parentsTruncated 标记父层截断。标签采用固定枚举。rows 的 section、children、cells 分别表示父容器、直接单元格标签和数量。rowCount 为本次采样行数，columnCount 为样本最大单元格数，不展开合并单元格。整表跳过表头、表尾和无可见布局的行，最多扫描 500 行、返回 40 行，每行列出前 64 个单元格标签。truncated 为真时仅代表样本。虚拟列表未挂载行、其他分页和被过滤行不参与。
+- keyPresent 表示 data-row-key 存在。keyKind 分为 missing、shortDigits、longDigits（至少 16 位纯数字）及 other。missing 是缺键行数，duplicate 表示该行键在前面出现过，duplicates 表示样本中发现重复。sequence 用字符串逐行比较，zero 或 one 代表从 0 或 1 连续，neither 表示不符合，单行查询、未扫完或无样本时为 unknown。单行查询的 duplicates 为 null。
+- rows[i].react.host 检查行的 React 宿主属性，current 和 alternate 检查最近 20 层中有 record 的组件及其另一分支。componentLevel 从行向上计数，sameRecord 比较对象引用，idsMatch 比较双方可核验的 id 和 memberId。null 表示缺少分支或无法确定，不能当作相等。alternate 可能是旧渲染或待提交渲染。React 私有结构可能随版本变化，已在 React 18.3.1 复测。
+- 每个可用分支返回 hasRecord。id 和 memberId 仅返回 type、numberKind、matchesKey。安全整数、字符串和 bigint 可按字符串精确比较，非安全整数不做相等推断。固定字段 siteId、createdAt、isSensitive、isTop、isSpec、status 仅返回类型。仅检查自有数据属性，访问器不执行，按 missing 处理。
+- eye 只识别固定的常见眼睛图标标记。levels[0] 是首个可见图标，向上到 tr 最多 10 层。nativeClick 表示该层存在原生 click 监听器，reactClick 表示该层 React 宿主有 onClick 函数。多个独立图标或检查不完整时 eye.truncated 为真。委托到行外的监听器不在范围内，监听器存在不证明其实际业务行为。
 
 ## 自动核对接口字段
 
@@ -85,7 +109,7 @@ start、read 和 stop 的命令格式不变。每条 rows 记录新增固定的 
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.11.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.12.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

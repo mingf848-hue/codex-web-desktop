@@ -63,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.11",
+    "1.0.12",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -356,6 +356,182 @@ try {
   console.log("Schema diagnosis passed");
   const inspectTree = (structure) =>
     cmd({ action: "snapshot", tab, structure });
+  const checkTable = (selector, origin = url(one)) =>
+    cmd({
+      action: "snapshot",
+      tab,
+      structure: { selector },
+      origin,
+      table: true,
+    }).then((r) => r.structure);
+  await a.setContent(
+    "<main><table><thead><tr><th>title</th></tr></thead><tbody></tbody></table></main>",
+  );
+  await a.evaluate(() => {
+    const body = document.querySelector("tbody");
+    for (const key of [
+      "0",
+      "1",
+      "1",
+      "123456789012345678",
+      "privateMarker",
+      null,
+    ]) {
+      const r = body.insertRow();
+      if (key !== null) r.setAttribute("data-row-key", key);
+      r.insertCell().innerHTML =
+        '<button><span class="anticon-eye">privateMarker</span></button>';
+      r.querySelector("button").addEventListener(
+        "click",
+        () => (document.title = "clicked"),
+      );
+    }
+  });
+  await assert.rejects(checkTable("main"), /表格/);
+  await assert.rejects(checkTable("tr"), /表格/);
+  await assert.rejects(checkTable("table", url(two)), /来源/);
+  assert.throws(() =>
+    validate({
+      action: "snapshot",
+      tab,
+      table: true,
+      origin: url(one),
+      structure: { selector: "tr" },
+      field: "other",
+    }),
+  );
+  for (const extra of [
+    { script: "invalid" },
+    { structure: { selector: "tr", depth: 1 } },
+    { table: false },
+    { origin: undefined },
+    { structure: { x: 1, y: 2 } },
+  ]) {
+    assert.throws(() =>
+      validate({
+        action: "snapshot",
+        tab,
+        structure: { selector: "tr" },
+        origin: url(one),
+        table: true,
+        ...extra,
+      }),
+    );
+  }
+  const layout = await checkTable("table");
+  assert.equal(layout.rowCount, 6);
+  assert.equal(layout.columnCount, 1);
+  assert.equal(layout.duplicates, true);
+  assert.equal(layout.missing, 1);
+  assert.equal(layout.rows[3].keyKind, "longDigits");
+  assert.equal(layout.rows[4].keyKind, "other");
+  assert.equal(layout.rows[5].keyPresent, false);
+  assert.equal(layout.rows[0].eye.levels[1].nativeClick, true);
+  assert.equal(layout.rows[0].eye.levels[0].nativeClick, false);
+  assert(!/privateMarker|123456789012345678/.test(JSON.stringify(layout)));
+  assert.notEqual(await a.title(), "clicked");
+  assert.equal((await checkTable("tbody>tr:nth-child(2)")).parents[0], "tbody");
+  await a.evaluate(() => {
+    const b = document.querySelector("tbody");
+    while (b.rows.length > 2) b.deleteRow(2);
+  });
+  assert.equal((await checkTable("table")).sequence, "zero");
+  await a.evaluate(() => {
+    [...document.querySelector("tbody").rows].forEach(
+      (tr, i) => (tr.dataset.rowKey = String(i + 1)),
+    );
+  });
+  assert.equal((await checkTable("table")).sequence, "one");
+  await a.evaluate(() => {
+    const b = document.querySelector("tbody");
+    for (let i = 0; i < 42; i++)
+      b.insertRow().insertCell().textContent = "sample";
+  });
+  assert.equal((await checkTable("table")).truncated, true);
+  if (process.env.REACT_FIXTURE) {
+    await a.setContent('<div id="app"></div>');
+    for (const pkg of ["react", "react-dom"])
+      await a.addScriptTag({
+        path:
+          process.env.REACT_FIXTURE +
+          "/" +
+          pkg +
+          "/umd/" +
+          pkg +
+          ".production.min.js",
+      });
+    await a.evaluate(() => {
+      const h = React.createElement,
+        root = ReactDOM.createRoot(document.querySelector("#app"));
+      function Row({ record }) {
+        return h(
+          "tr",
+          { "data-row-key": record.id },
+          h(
+            "td",
+            null,
+            h(
+              "button",
+              {
+                onClick: () => {
+                  document.title = "clicked";
+                },
+              },
+              h("span", { className: "anticon-eye" }, "privateMarker"),
+            ),
+          ),
+        );
+      }
+      for (const id of ["123456789012345678", "123456789012345679"]) {
+        const record = {
+          id,
+          memberId: 9007199254740992,
+          status: 2,
+          siteId: "privateMarker",
+          createdAt: "privateMarker",
+          isSensitive: true,
+          isTop: false,
+          isSpec: 1,
+        };
+        Object.defineProperty(
+          record,
+          id.endsWith("8") ? "createdAt" : "notes",
+          {
+            get() {
+              document.title = "getter";
+              return "privateMarker";
+            },
+          },
+        );
+        ReactDOM.flushSync(() =>
+          root.render(h("table", null, h("tbody", null, h(Row, { record })))),
+        );
+      }
+    });
+    const single = await checkTable("tr");
+    const binding = single.rows[0].react;
+    assert(binding?.current?.hasRecord, JSON.stringify(single));
+    assert.equal(binding.current.id.matchesKey, true);
+    assert.equal(binding.alternate.id.matchesKey, false);
+    assert.equal(binding.current.memberId.numberKind, "unsafeInteger");
+    assert.equal(binding.current.memberId.matchesKey, null);
+    assert.equal(binding.idsMatch, false);
+    assert.equal(binding.alternate.createdAt, "missing");
+    assert.equal(binding.current.createdAt, "string");
+    assert.equal(binding.current.siteId, "string");
+    assert.equal(binding.current.status, "number");
+    assert.equal(binding.current.isSensitive, "boolean");
+    assert.equal(binding.current.isTop, "boolean");
+    assert.equal(binding.current.isSpec, "number");
+    assert.equal(binding.sameRecord, false);
+    assert.equal(binding.host.hasRecord, false);
+    assert(!JSON.stringify(single).includes("notes"));
+    assert.equal(single.rows[0].eye.levels[1].reactClick, true);
+    assert(!/privateMarker|12345678901234567/.test(JSON.stringify(single)));
+    assert(!["clicked", "getter"].includes(await a.title()));
+    console.log("React current and alternate passed");
+  }
+  console.log("Read-only table diagnostics passed");
   await a.setContent(
     '<main><button>Try</button><input value="secret"><div hidden id="hidden"></div></main>',
   );

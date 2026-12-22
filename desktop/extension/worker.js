@@ -467,16 +467,25 @@ async function execute(c, session, expectedOrigin) {
         });
     if (a === "snapshot" && c.structure) {
       if (!current.active) throw Error("请选择活动标签页");
-      const { result, exceptionDetails } = await run("Runtime.evaluate", {
-        expression:
-          "(" +
-          structureTree.toString() +
-          ")(" +
-          JSON.stringify(c.structure) +
-          ")",
-        contextId: executionContextId,
-        returnByValue: true,
-      });
+      if (c.table && new URL(current.url).origin !== c.origin)
+        throw Error("表格来源不符");
+      const { result, exceptionDetails } = c.table
+        ? {
+            result: await tableReport(run, executionContextId, {
+              selector: c.structure.selector,
+              table: true,
+            }),
+          }
+        : await run("Runtime.evaluate", {
+            expression:
+              "(" +
+              structureTree.toString() +
+              ")(" +
+              JSON.stringify(c.structure) +
+              ")",
+            contextId: executionContextId,
+            returnByValue: true,
+          });
       if (exceptionDetails || !result.value) throw Error("结构查询失败");
       const now = await chrome.tabs.get(t.id);
       const tree = await run("Page.getFrameTree");
@@ -689,7 +698,7 @@ async function execute(c, session, expectedOrigin) {
   }
 }
 
-function structureTree({ selector = "body", x, y, depth = 2 }) {
+function structureTree({ selector = "body", x, y, depth = 2, table = false }) {
   const contexts = new Map([[document, { x: 0, y: 0, sx: 1, sy: 1 }]]);
   function enter(el) {
     const frame = el.localName === "iframe";
@@ -754,6 +763,7 @@ function structureTree({ selector = "body", x, y, depth = 2 }) {
       root = matches[0];
     }
   }
+  if (table) return ["table", "tr"].includes(root.localName) ? root : null;
   function parentOf(el) {
     return el.parentElement || contexts.get(el.getRootNode()).host;
   }
@@ -1148,3 +1158,418 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
   row.state = failed ? "failed" : "finished";
   p.pending.delete(id);
 });
+
+// This runs only in the extension's isolated world. DOM references stay in a
+// short-lived debugger object group, never in the wire representation.
+function tableLayout() {
+  const selected = this;
+  const one = selected.localName === "tr";
+  const table = selected.closest("table");
+  const visible = (el) =>
+    el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+    el.getClientRects().length > 0;
+  if (!table || !selected.isConnected || !visible(selected) || !visible(table))
+    return null;
+  const kind = (el) =>
+    [
+      "table",
+      "thead",
+      "tbody",
+      "tfoot",
+      "tr",
+      "td",
+      "th",
+      "div",
+      "section",
+      "main",
+      "button",
+      "span",
+      "svg",
+      "i",
+      "a",
+    ].includes(el.localName)
+      ? el.localName
+      : "other";
+  const parents = [];
+  let parent = selected.parentElement;
+  while (parent && parents.length < 10) {
+    parents.push(kind(parent));
+    parent = parent.parentElement;
+  }
+  const rows = [],
+    refs = [],
+    seen = new Set();
+  const count = one ? 1 : table.rows.length;
+  let scanned = 0,
+    duplicates = false,
+    zero = true,
+    first = true,
+    missing = 0,
+    columns = 0;
+  while (scanned < count && scanned < 500 && rows.length < 40) {
+    const tr = one ? selected : table.rows[scanned];
+    scanned++;
+    if (!one && ["thead", "tfoot"].includes(tr.parentElement.localName))
+      continue;
+    if (!visible(tr)) continue;
+    const key = tr.getAttribute("data-row-key");
+    const duplicate = key !== null && seen.has(key);
+    if (key === null) missing++;
+    else seen.add(key);
+    duplicates ||= duplicate;
+    zero &&= key === String(rows.length);
+    first &&= key === String(rows.length + 1);
+    const cells = tr.cells.length;
+    columns = Math.max(columns, cells);
+    const item = {
+      section: kind(tr.parentElement),
+      cells,
+      children: [],
+      keyPresent: key !== null,
+      keyKind:
+        key === null
+          ? "missing"
+          : /^\d+$/.test(key)
+            ? key.length >= 16
+              ? "longDigits"
+              : "shortDigits"
+            : "other",
+      duplicate,
+      eye: { found: false, levels: [], truncated: false },
+    };
+    for (let j = 0; j < Math.min(cells, 64); j++)
+      item.children.push(kind(tr.cells[j]));
+    item.cellsTruncated = cells > 64;
+    refs.push(tr);
+    const icons = tr.querySelectorAll(
+      '.anticon-eye,.anticon-eye-invisible,[data-icon="eye"],[data-icon="eye-invisible"],.lucide-eye,.lucide-eye-off,[aria-label="eye"],[aria-label="eye-invisible"]',
+    );
+    let eye;
+    for (let j = 0; j < Math.min(icons.length, 64); j++) {
+      const icon = icons[j];
+      if (icon.closest("tr") !== tr || !visible(icon)) continue;
+      if (eye && eye.contains(icon)) continue;
+      if (eye) {
+        item.eye.truncated = true;
+        break;
+      }
+      eye = icon;
+    }
+    if (icons.length > 64) item.eye.truncated = true;
+    if (eye) {
+      item.eye.found = true;
+      for (let el = eye; el; el = el.parentElement) {
+        if (item.eye.levels.length === 10) {
+          item.eye.truncated = true;
+          break;
+        }
+        refs.push(el);
+        item.eye.levels.push({ tag: kind(el) });
+        if (el === tr) break;
+      }
+    }
+    rows.push(item);
+  }
+  const incomplete = scanned < count;
+  return [
+    {
+      parents,
+      parentsTruncated: !!parent,
+      rows,
+      rowCount: rows.length,
+      columnCount: columns,
+      missing,
+      duplicates: one ? null : duplicates,
+      sequence:
+        one || incomplete || !rows.length
+          ? "unknown"
+          : zero
+            ? "zero"
+            : first
+              ? "one"
+              : "neither",
+      truncated:
+        incomplete || rows.some((r) => r.cellsTruncated || r.eye.truncated),
+    },
+    ...refs,
+  ];
+}
+
+// Only own data descriptors. Never invoke a getter, React component or handler.
+// Executed with V8 side-effect checks in the selected node's page context.
+function bindingSummary(eye) {
+  const read = (obj, k) => {
+    if (obj === null || typeof obj !== "object") return undefined;
+    const d = Object.getOwnPropertyDescriptor(obj, k);
+    return d && Object.hasOwn(d, "value") ? d.value : undefined;
+  };
+  const keys = Object.getOwnPropertyNames(this);
+  const prop = (prefix) => {
+    const k = keys.find((k) => k.startsWith(prefix));
+    return k ? read(this, k) : undefined;
+  };
+  const host = prop("__reactProps$");
+  if (eye) return typeof read(host, "onClick") === "function";
+  const fiber = prop("__reactFiber$");
+  const key = this.getAttribute("data-row-key");
+  const type = (v) =>
+    v === undefined
+      ? "missing"
+      : v === null
+        ? "null"
+        : Array.isArray(v)
+          ? "array"
+          : typeof v;
+  const comparable = (v) =>
+    typeof v === "string" || typeof v === "bigint" || Number.isSafeInteger(v);
+  function identity(v) {
+    return {
+      type: type(v),
+      numberKind:
+        typeof v !== "number"
+          ? null
+          : !Number.isFinite(v)
+            ? "nonFinite"
+            : !Number.isInteger(v)
+              ? "fractional"
+              : Number.isSafeInteger(v)
+                ? "safeInteger"
+                : "unsafeInteger",
+      matchesKey: key !== null && comparable(v) ? String(v) === key : null,
+    };
+  }
+  const record = (props) => read(props, "record");
+  const present = (v) => type(v) === "object";
+  function summary(v) {
+    if (!present(v)) return { hasRecord: false };
+    return {
+      hasRecord: true,
+      id: identity(read(v, "id")),
+      memberId: identity(read(v, "memberId")),
+      siteId: type(read(v, "siteId")),
+      status: type(read(v, "status")),
+      createdAt: type(read(v, "createdAt")),
+      isSensitive: type(read(v, "isSensitive")),
+      isTop: type(read(v, "isTop")),
+      isSpec: type(read(v, "isSpec")),
+    };
+  }
+  const result = {
+    host: summary(record(host)),
+    fiber: !!fiber,
+    current: null,
+    alternate: null,
+    sameRecord: null,
+    idsMatch: null,
+    componentLevel: null,
+  };
+  const alt = (f) => read(f, "alternate");
+  const up = (f) => read(f, "return");
+  const props = (f) => read(f, "memoizedProps");
+  // Identify the mounted branch from the root, including shared child lists.
+  function current(start) {
+    let a = start,
+      b = alt(start);
+    for (let n = 0; n < 100 && a; n++) {
+      const parent = up(a);
+      if (!parent) {
+        if (read(a, "tag") !== 3) return null;
+        const mounted = read(read(a, "stateNode"), "current");
+        return mounted === a ? start : b && mounted === b ? alt(start) : null;
+      }
+      if (
+        b &&
+        (parent === up(b) ||
+          read(parent, "child") === read(alt(parent), "child"))
+      ) {
+        let child = read(parent, "child");
+        for (let i = 0; child && i < 200; i++, child = read(child, "sibling")) {
+          if (child === a || child === b) {
+            if (
+              parent === up(b) &&
+              alt(parent) &&
+              read(parent, "child") !== read(alt(parent), "child")
+            )
+              return null;
+            return child === a ? start : alt(start);
+          }
+        }
+        return null;
+      }
+      a = parent;
+      b = alt(a);
+    }
+    return null;
+  }
+  for (let level = 1, f = up(fiber); f && level <= 20; level++, f = up(f)) {
+    if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
+    if (!present(record(props(f))) && !present(record(props(alt(f))))) continue;
+    result.componentLevel = level;
+    const mounted = current(f);
+    if (!mounted) break;
+    const a = record(props(mounted)),
+      b = record(props(alt(mounted)));
+    result.current = summary(a);
+    if (alt(mounted)) result.alternate = summary(b);
+    if (present(a) && present(b)) {
+      result.sameRecord = a === b;
+      const pairs = ["id", "memberId"]
+        .map((k) => [read(a, k), read(b, k)])
+        .filter(([x, y]) => x !== undefined || y !== undefined);
+      const checks = pairs.map(([x, y]) =>
+        comparable(x) && comparable(y) ? String(x) === String(y) : null,
+      );
+      if (checks.includes(false)) result.idsMatch = false;
+      else if (checks.length && checks.every(Boolean)) result.idsMatch = true;
+    }
+    break;
+  }
+  return result;
+}
+
+// Rebuild a fixed schema at the extension boundary. Page objects are never
+// merged into the response, even if the page has replaced built-ins.
+function fixedBinding(value) {
+  if (!value || typeof value !== "object") return null;
+  const flag = (v) => (typeof v === "boolean" ? v : null);
+  const type = (v) =>
+    [
+      "missing",
+      "null",
+      "array",
+      "string",
+      "number",
+      "bigint",
+      "boolean",
+      "object",
+      "function",
+      "symbol",
+    ].includes(v)
+      ? v
+      : null;
+  const id = (v) => ({
+    type: type(v?.type),
+    matchesKey: flag(v?.matchesKey),
+    numberKind: [
+      "nonFinite",
+      "fractional",
+      "safeInteger",
+      "unsafeInteger",
+    ].includes(v?.numberKind)
+      ? v.numberKind
+      : null,
+  });
+  function summary(s) {
+    if (!s) return null;
+    if (s.hasRecord !== true) return { hasRecord: flag(s.hasRecord) };
+    return {
+      hasRecord: true,
+      id: id(s.id),
+      memberId: id(s.memberId),
+      siteId: type(s.siteId),
+      createdAt: type(s.createdAt),
+      isSensitive: type(s.isSensitive),
+      isTop: type(s.isTop),
+      isSpec: type(s.isSpec),
+      status: type(s.status),
+    };
+  }
+  const n = value.componentLevel;
+  return {
+    host: summary(value.host),
+    fiber: flag(value.fiber),
+    current: summary(value.current),
+    alternate: summary(value.alternate),
+    sameRecord: flag(value.sameRecord),
+    idsMatch: flag(value.idsMatch),
+    componentLevel: Number.isInteger(n) && n >= 1 && n <= 20 ? n : null,
+  };
+}
+
+async function tableReport(run, executionContextId, structure) {
+  const objectGroup = "table-" + crypto.randomUUID();
+  async function call(objectId, fn, params = {}) {
+    return (
+      await run("Runtime.callFunctionOn", {
+        objectId,
+        objectGroup,
+        functionDeclaration: fn.toString(),
+        ...params,
+      })
+    ).result;
+  }
+  try {
+    const root = await run("Runtime.evaluate", {
+      expression:
+        "(" + structureTree.toString() + ")(" + JSON.stringify(structure) + ")",
+      contextId: executionContextId,
+      objectGroup,
+    });
+    if (root.exceptionDetails || root.result.subtype !== "node")
+      throw Error("请选择唯一可见的表格或行");
+    const list = await call(root.result.objectId, tableLayout);
+    if (list.subtype !== "array") throw Error("表格不可见");
+    const { result } = await run("Runtime.getProperties", {
+      objectId: list.objectId,
+      ownProperties: true,
+    });
+    const refs = new Map(result.map((p) => [p.name, p.value?.objectId]));
+    const report = (
+      await call(
+        refs.get("0"),
+        function () {
+          return this;
+        },
+        { returnByValue: true },
+      )
+    ).value;
+    let index = 1;
+    async function inspect(ref, eye, level) {
+      const { node } = await run("DOM.describeNode", {
+        objectId: ref,
+        depth: 0,
+      });
+      const { object } = await run("DOM.resolveNode", {
+        backendNodeId: node.backendNodeId,
+        objectGroup,
+      });
+      if (level) {
+        const { listeners } = await run("DOMDebugger.getEventListeners", {
+          objectId: object.objectId,
+          depth: 1,
+        });
+        level.nativeClick = listeners.some((l) => l.type === "click");
+      }
+      const out = await call(object.objectId, bindingSummary, {
+        arguments: [{ value: eye }],
+        returnByValue: true,
+        throwOnSideEffect: true,
+      });
+      return eye
+        ? typeof out.value === "boolean"
+          ? out.value
+          : null
+        : fixedBinding(out.value);
+    }
+    for (const row of report.rows) {
+      row.react = await inspect(refs.get(String(index++)), false);
+      for (const level of row.eye.levels) {
+        const ref = refs.get(String(index++));
+        level.reactClick = await inspect(ref, true, level);
+      }
+    }
+    const stable = await call(
+      list.objectId,
+      function () {
+        return this.slice(1).every((el) => el.isConnected);
+      },
+      { returnByValue: true },
+    );
+    if (stable.value !== true) throw Error("表格已变化");
+    return { value: report };
+  } catch {
+    throw Error("表格诊断失败，请确认来源和唯一可见的 table 或 tr");
+  } finally {
+    await run("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
+  }
+}

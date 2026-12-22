@@ -68,6 +68,24 @@ export function validate(c) {
     } else if (typeof d.id !== "string" || !/^[a-f0-9-]{36}$/.test(d.id))
       throw Error("诊断编号无效");
   }
+  if (
+    c.table !== undefined ||
+    (c.action === "snapshot" && c.origin !== undefined)
+  ) {
+    if (
+      c.action !== "snapshot" ||
+      c.table !== true ||
+      typeof c.origin !== "string" ||
+      !/^https?:/.test(c.origin) ||
+      new URL(c.origin).origin !== c.origin ||
+      typeof c.structure?.selector !== "string" ||
+      Object.keys(c.structure).length !== 1 ||
+      Object.keys(c).some(
+        (k) => !["action", "tab", "origin", "table", "structure"].includes(k),
+      )
+    )
+      throw Error("表格诊断须指定来源和唯一选择器");
+  }
   if (c.structure !== undefined) {
     const s = c.structure;
     if (
