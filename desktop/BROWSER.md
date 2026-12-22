@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.9
+# Codex Web 远程操控 1.0.10
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -26,9 +26,15 @@
 {"action":"snapshot","tab":123,"diagnose":{"op":"stop","id":"ID"}}
 ```
 
-只观察当前活动标签页主文档的同源 Fetch 和 XHR。切换标签、页面导航、断开或超时会清除诊断。最多 10 次匹配、24 个预期字段。query 为字符串，body 和 response 支持 JSON，数组元素用数字下标。仅比较指定路径的类型，不返回请求头、原文或字段值。支持 string、number、boolean、object、array、null。
+只观察当前活动标签页主文档的同源 Fetch 和 XHR。路径精确匹配，查询串不参与路径匹配。仅在原活动标签、同一来源、顶层文档和 loader 不变时，允许 history.pushState 和 history.replaceState 切换 SPA 路由。切换标签后再切回、刷新、替换文档、真实导航、跨站、普通锚点跳转、断开或超时均须重新 start。路由变化和 read 不续期。最多 10 次匹配、24 个预期字段。query 为字符串，body 和 response 支持 JSON，数组元素用数字下标。仅比较指定路径的类型，不返回请求头、原文或字段值。支持 string、number、boolean、object、array、null。
 
 count 为已观察到的请求数，pending 为尚未完成的数量。按行核验 method、status、ms 和 fields。missing 表示解析成功但找不到字段，unavailable 代表无法核验（例如非 JSON 或超过 65536 字符）。无匹配、未完成、重定向、失败、overflow 或无法核验时均不可判定通过。无法据此判断字段值是否相等。
+
+列表进入详情的推荐顺序为 start → light 快照 → 点击详情 → read → stop。可以在返回的 id 下轮询，直到 pending 为 0 且目标请求完成。若详情实际打开新标签页，原诊断无法跨页延续。
+
+- 每行 body.format 和 response.format 标识 json、nonJson 或 unavailable。未附带请求体时 body.format 为 empty。只在声明 response 字段且响应 MIME 为 JSON 时解析响应体。nonJson 也可能表示响应 MIME 非 JSON。仅解析成功的 JSON 对象提供 topLevelCount，统计顶层键数量，数组和标量不提供该项。
+- occurrence 从 1 开始，对同一方法和精确路径按发起顺序计数。即使查询参数或正文不同也会累计，不能据此判定报文相同。count 最多为 10，超出时 overflow 为 true。
+- 数字字段仍以 number 匹配类型。numberKind 区分 safeInteger、unsafeInteger、decimal、exponent、outOfRange 和 unknown。采用原始 JSON 数字记法分类，旧浏览器未提供原始数字标记时为 unknown。unsafeInteger 不能当作精确整数，decimal 和 exponent 也不承诺数值精度。match 只表示类型是否符合预期。
 
 ## 连续操作
 
@@ -68,7 +74,7 @@ count 为已观察到的请求数，pending 为尚未完成的数量。按行核
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.9.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.10.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。

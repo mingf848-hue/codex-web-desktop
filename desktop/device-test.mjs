@@ -12,6 +12,7 @@ import { actions, validate } from "./extension/actions.mjs";
 const site = () =>
   createServer((req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (req.url === "/fixture?plain") return res.end("sample");
     if (req.url.startsWith("/fixture?")) {
       res.setHeader("Content-Type", "application/json");
       return res.end(
@@ -62,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.9",
+    "1.0.10",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -186,6 +187,9 @@ try {
     path: "/fixture",
     fields: {
       "body.item": "number",
+      "body.large": "number",
+      "body.fraction": "number",
+      "body.exp": "number",
       "query.kind": "string",
       "response.data.ok": "boolean",
       "response.data.absent": "number",
@@ -204,6 +208,8 @@ try {
   assert.equal((await read()).count, 0);
   await a.evaluate(() => {
     document.querySelector("button").onclick = async () => {
+      history.pushState({}, "", "/detail");
+      history.replaceState({}, "", "/detail/active");
       await fetch("/fixture-other");
       await (
         await fetch("/fixture?kind=privateExample", {
@@ -234,8 +240,60 @@ try {
   assert.equal(row.fields["response.data.ok"].match, true);
   assert.equal(row.fields["response.data.absent"].actual, "missing");
   assert(!JSON.stringify(report).includes("privateExample"));
+  assert.deepEqual(row.body, { format: "json", topLevelCount: 2 });
+  assert.deepEqual(row.response, { format: "json", topLevelCount: 1 });
+  await a.evaluate(async () => {
+    await fetch("/fixture?again", {
+      method: "POST",
+      body: '{"large":9007199254740993,"item":1,"fraction":1.00,"exp":1e3}',
+    });
+    await fetch("/fixture?plain", { method: "POST", body: "privateExample" });
+  });
+  report = await read();
+  for (let n = 0; n < 10 && report.pending; n++) report = await read();
+  assert.equal(report.count, 3);
+  assert.equal(report.pending, 0);
+  const [, numbers, plain] = report.rows;
+  assert.equal(numbers.occurrence, 2);
+  assert.equal(numbers.fields["body.item"].numberKind, "safeInteger");
+  assert.equal(numbers.fields["body.large"].numberKind, "unsafeInteger");
+  assert.equal(numbers.fields["body.fraction"].numberKind, "decimal");
+  assert.equal(numbers.fields["body.exp"].numberKind, "exponent");
+  assert.equal(plain.body.format, "nonJson");
+  assert.equal(plain.response.format, "nonJson");
+  assert.equal(plain.fields["body.item"].match, null);
+  assert(
+    !/privateExample|900719925474099|password/.test(JSON.stringify(report)),
+  );
   await diag({ op: "stop", id });
   await assert.rejects(read(), /失效/);
+  async function invalidates(change) {
+    const check = await diag(start);
+    await change();
+    await assert.rejects(diag({ op: "read", id: check.id }), /失效/);
+  }
+  await invalidates(async () => {
+    await b.bringToFront();
+    await a.bringToFront();
+  });
+  await invalidates(() => a.reload());
+  await invalidates(() => a.goto(url(one) + "/different"));
+  await invalidates(() =>
+    a.evaluate(() => {
+      location.hash = "fragment";
+    }),
+  );
+  await invalidates(async () => {
+    await a.goto(url(two));
+    await a.goto(url(one));
+  });
+  if (process.env.TEST_PROBE_TIMEOUT)
+    await invalidates(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 16000));
+      await a.evaluate(() => history.pushState({}, "", "/late"));
+      await cmd({ action: "snapshot", tab, light: true });
+      await new Promise((resolve) => setTimeout(resolve, 15000));
+    });
   console.log("Schema diagnosis passed");
   const inspectTree = (structure) =>
     cmd({ action: "snapshot", tab, structure });

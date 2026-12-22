@@ -84,7 +84,15 @@ chrome.debugger.onDetach.addListener((source) => {
   }
 });
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
-  if (probe?.dest.tabId === id && (change.url || change.status === "loading"))
+  // SPA history updates can also report loading. CDP identifies document changes.
+  if (
+    probe?.dest.tabId === id &&
+    (!tab.active ||
+      tab.pendingUrl ||
+      (change.url &&
+        (!eligible(tab) ||
+          new URL(change.url).origin !== probe.options.origin)))
+  )
     clearProbe();
   if (
     target?.tabId === id &&
@@ -866,20 +874,46 @@ function clearProbe(disable = true) {
   if (!p) return;
   clearTimeout(p.timer);
   if (disable && target === p.dest)
-    return chrome.debugger
-      .sendCommand(p.dest, "Network.disable")
-      .catch(() => {});
+    return Promise.allSettled(
+      ["Network.disable", "Page.disable"].map((method) =>
+        chrome.debugger.sendCommand(p.dest, method),
+      ),
+    );
 }
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   if (probe && windowId === probe.windowId && tabId !== probe.dest.tabId)
     clearProbe();
 });
 
+async function verifyProbe(p, run) {
+  const [tab, tree] = await Promise.all([
+    chrome.tabs.get(p.dest.tabId),
+    run("Page.getFrameTree"),
+  ]);
+  const current = tree.frameTree.frame;
+  if (
+    probe !== p ||
+    performance.now() >= p.deadline ||
+    !tab.active ||
+    tab.windowId !== p.windowId ||
+    tab.pendingUrl ||
+    !eligible(tab) ||
+    current.id !== p.frame ||
+    current.loaderId !== p.loader ||
+    new URL(tab.url).origin !== p.options.origin ||
+    new URL(current.url).origin !== p.options.origin
+  ) {
+    if (probe === p) await clearProbe();
+    throw Error("诊断已失效");
+  }
+}
 async function diagnose(options, tab, page, dest, run) {
   if (!tab.active || tab.pendingUrl) throw Error("请选择活动页");
   if (options.op === "start") {
     if (new URL(tab.url).origin !== options.origin) throw Error("诊断来源不符");
     await clearProbe();
+    if (!page.loaderId || !page.id) throw Error("无法确认主文档");
+    await run("Page.enable");
     await run("Network.enable", {
       maxPostDataSize: 65536,
       maxResourceBufferSize: 262144,
@@ -890,6 +924,7 @@ async function diagnose(options, tab, page, dest, run) {
       windowId: tab.windowId,
       frame: page.id,
       loader: page.loaderId,
+      deadline: performance.now() + 30000,
       options,
       id: crypto.randomUUID(),
       pending: new Map(),
@@ -899,17 +934,12 @@ async function diagnose(options, tab, page, dest, run) {
     p.timer = setTimeout(() => {
       if (probe === p) clearProbe();
     }, 30000);
+    await verifyProbe(p, run);
     return { id: p.id, expiresMs: 30000 };
   }
   const p = probe;
-  if (
-    !p ||
-    p.id !== options.id ||
-    p.dest !== dest ||
-    p.loader !== page.loaderId ||
-    new URL(tab.url).origin !== p.options.origin
-  )
-    throw Error("诊断已失效");
+  if (!p || p.id !== options.id || p.dest !== dest) throw Error("诊断已失效");
+  await verifyProbe(p, run);
   const out = {
     count: p.rows.length,
     pending: p.pending.size,
@@ -930,6 +960,7 @@ function classify(fields, group, source, valid = true) {
         if (
           !value ||
           typeof value !== "object" ||
+          value instanceof NumericKind ||
           !Object.hasOwn(value, part)
         ) {
           value = undefined;
@@ -945,32 +976,76 @@ function classify(fields, group, source, valid = true) {
           ? "null"
           : Array.isArray(value)
             ? "array"
-            : typeof value;
+            : value instanceof NumericKind
+              ? "number"
+              : typeof value;
     output[key] = {
       expected,
       actual,
       match: valid ? expected === actual : null,
+      ...(value instanceof NumericKind ? { numberKind: value.kind } : {}),
     };
   }
   return output;
 }
-function jsonTypes(fields, group, text) {
+// Classify the original JSON token before a rounded Number can look integral.
+class NumericKind {
+  constructor(value, raw) {
+    this.kind = !Number.isFinite(value)
+      ? "outOfRange"
+      : !raw
+        ? "unknown"
+        : /[eE]/.test(raw)
+          ? "exponent"
+          : raw.includes(".")
+            ? "decimal"
+            : Number.isSafeInteger(value)
+              ? "safeInteger"
+              : "unsafeInteger";
+  }
+}
+function jsonTypes(fields, group, text, meta) {
+  meta.format = "unavailable";
   if (typeof text === "string" && text.length <= 65536) {
     try {
-      return classify(fields, group, JSON.parse(text));
-    } catch {}
+      const data = JSON.parse(text, (_, v, ctx) =>
+        typeof v === "number" ? new NumericKind(v, ctx?.source) : v,
+      );
+      meta.format = "json";
+      if (
+        data &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        !(data instanceof NumericKind)
+      )
+        meta.topLevelCount = Object.keys(data).length;
+      return classify(fields, group, data);
+    } catch (err) {
+      if (err instanceof SyntaxError) meta.format = "nonJson";
+    }
   }
   return classify(fields, group, null, false);
 }
 chrome.debugger.onEvent.addListener(async (source, event, e) => {
   const p = probe;
+  if (!p || source.tabId !== p.dest.tabId || source.sessionId) return;
   if (
-    !p ||
-    source.tabId !== p.dest.tabId ||
-    source.sessionId ||
-    !event.startsWith("Network.")
-  )
+    performance.now() >= p.deadline ||
+    (event === "Page.frameNavigated" && !e.frame.parentId) ||
+    (event === "Page.documentOpened" && e.frame.id === p.frame) ||
+    (event === "Page.frameDetached" && e.frameId === p.frame) ||
+    (event === "Page.navigatedWithinDocument" &&
+      e.frameId === p.frame &&
+      (e.navigationType !== "historyApi" ||
+        new URL(e.url).origin !== p.options.origin)) ||
+    (event === "Network.requestWillBeSent" &&
+      e.frameId === p.frame &&
+      e.type === "Document")
+  ) {
+    clearProbe();
     return;
+  }
+  if (!event.startsWith("Network.")) return;
   const { fields, origin, path } = p.options;
   const id = e.requestId;
   const item = p.pending.get(id);
@@ -993,7 +1068,12 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
       return;
     }
     const method = e.request.method;
+    const body = { format: "empty" };
     const row = {
+      body,
+      response: { format: "unavailable" },
+      occurrence:
+        1 + p.rows.filter((previous) => previous.method === method).length,
       state: "pending",
       method: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].includes(method)
         ? method
@@ -1001,7 +1081,7 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
       fields: {
         ...classify(fields, "query", Object.fromEntries(url.searchParams)),
         ...(e.request.hasPostData
-          ? jsonTypes(fields, "body", e.request.postData)
+          ? jsonTypes(fields, "body", e.request.postData, body)
           : classify(fields, "body", {})),
       },
     };
@@ -1014,6 +1094,7 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
   if (event === "Network.responseReceived") {
     row.status = e.response.status;
     item.json = /[/+]json$/i.test(e.response.mimeType);
+    if (!item.json) row.response.format = "nonJson";
     return;
   }
   if (!["Network.loadingFinished", "Network.loadingFailed"].includes(event))
@@ -1034,7 +1115,7 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
         { requestId: id },
       );
       if (!result.base64Encoded)
-        types = jsonTypes(fields, "response", result.body);
+        types = jsonTypes(fields, "response", result.body, row.response);
     } catch {}
   }
   if (probe !== p || p.pending.get(id) !== item) return;
