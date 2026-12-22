@@ -1,4 +1,5 @@
 const $ = (s) => document.getElementById(s);
+$("version").textContent = "v" + chrome.runtime.getManifest().version;
 let port;
 chrome.storage.local.get("site").then(({ site }) => {
   if (!$("site").value) $("site").value = site || "";
@@ -8,6 +9,12 @@ function channel() {
   if (port) return port;
   port = chrome.runtime.connect({ name: "control" });
   port.onMessage.addListener(({ connected, message, last }) => {
+    $("connection").textContent =
+      connected && message.startsWith("●")
+        ? "已连接"
+        : connected
+          ? "连接中"
+          : "未连接";
     $("status").textContent = message;
     $("last").textContent = last;
     $("form").hidden = connected;
@@ -15,6 +22,7 @@ function channel() {
   });
   port.onDisconnect.addListener(() => {
     port = null;
+    $("connection").textContent = "未连接";
     $("status").textContent = "未连接";
     $("last").textContent = "";
     $("form").hidden = false;

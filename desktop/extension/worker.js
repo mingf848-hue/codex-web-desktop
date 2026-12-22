@@ -1,4 +1,5 @@
-import { validate } from "./actions.mjs";
+import { jsonTypes, queryTypes, sameInteger } from "./schema.mjs";
+import { validate, capabilities, locator, networkError } from "./actions.mjs";
 chrome.action.onClicked.addListener(async () => {
   const url = chrome.runtime.getURL("control.html");
   const found = (await chrome.tabs.query({})).find((t) => t.url === url);
@@ -134,7 +135,13 @@ function connect(site, code) {
   status("正在配对…");
   s.onopen = () => {
     if (s !== ws) return;
-    s.send(JSON.stringify({ code, flow: true }));
+    s.send(
+      JSON.stringify({
+        code,
+        capabilities: capabilities(chrome.runtime.getManifest().version),
+        flow: true,
+      }),
+    );
     code = "";
   };
   s.onclose = (e) => {
@@ -162,7 +169,13 @@ function connect(site, code) {
       const result = await execute(validate(cmd), s);
       if (s === ws) s.send(JSON.stringify({ id, result }));
     } catch (err) {
-      if (s === ws) s.send(JSON.stringify({ id, error: err.message }));
+      if (s === ws)
+        s.send(
+          JSON.stringify({
+            id,
+            error: cmd?.diagnose ? networkError(err.message) : err.message,
+          }),
+        );
     } finally {
       busy = false;
     }
@@ -358,6 +371,8 @@ async function settleViewport(run) {
 }
 
 async function execute(c, session, expectedOrigin) {
+  if (c.capabilities) return capabilities(chrome.runtime.getManifest().version);
+  if (c.action === "locate") expectedOrigin = c.origin;
   if (c.action === "flow") return flow(c, session);
 
   const a = c.action;
@@ -465,51 +480,132 @@ async function execute(c, session, expectedOrigin) {
           frameId: page.id,
           worldName: "codex-web-inspect",
         });
-    if (a === "snapshot" && c.structure) {
-      if (!current.active) throw Error("请选择活动标签页");
-      if (c.table && new URL(current.url).origin !== c.origin)
-        throw Error("表格来源不符");
-      if (c.element && new URL(current.url).origin !== c.element.origin)
-        throw Error("元素来源不符");
-      const { result, exceptionDetails } =
-        c.table || c.element
-          ? {
-              result: await nodeReport(
-                run,
-                executionContextId,
-                c.element
-                  ? {
-                      ...c.structure,
-                      element: { ownership: c.element.ownership === true },
-                    }
-                  : {
-                      selector: c.structure.selector,
-                      table: true,
-                    },
-              ),
-            }
-          : await run("Runtime.evaluate", {
-              expression:
-                "(" +
-                structureTree.toString() +
-                ")(" +
-                JSON.stringify(c.structure) +
-                ")",
-              contextId: executionContextId,
-              returnByValue: true,
-            });
-      if (exceptionDetails || !result.value) throw Error("结构查询失败");
-      const now = await chrome.tabs.get(t.id);
-      const tree = await run("Page.getFrameTree");
+    if ((a === "snapshot" && (c.structure || c.batch)) || a === "locate") {
+      const origin =
+        c.element?.origin ?? c.origin ?? new URL(current.url).origin;
       if (
-        !now.active ||
-        now.pendingUrl ||
-        now.url !== t.url ||
-        tree.frameTree.frame.loaderId !== page.loaderId
+        !current.active ||
+        current.pendingUrl ||
+        new URL(current.url).origin !== origin
       )
-        throw Error("页面已变化");
-      if (result.value.error) throw Error(result.value.error);
-      return { structure: result.value };
+        throw Error("WRONG_ORIGIN 来源或活动标签页不符");
+      async function verify() {
+        const [now, tree] = await Promise.all([
+          chrome.tabs.get(t.id),
+          run("Page.getFrameTree"),
+        ]);
+        const top = tree.frameTree.frame;
+        if (
+          now.pendingUrl ||
+          !eligible(now) ||
+          !now.active ||
+          now.windowId !== t.windowId ||
+          now.url !== t.url ||
+          top.id !== page.id ||
+          !top.loaderId ||
+          top.loaderId !== page.loaderId ||
+          new URL(top.url).origin !== origin
+        )
+          throw Error("STALE 目标或页面已变化");
+      }
+      if (a === "locate") {
+        const spec = {
+          ...locator(c.structure),
+          element: { ownership: true, fast: true },
+        };
+        const end = performance.now() + (c.timeoutMs ?? 4000);
+        const checkDeadline = () => {
+          if (c.op === "wait" && performance.now() >= end)
+            throw issue("TIMEOUT");
+        };
+        for (;;) {
+          checkDeadline();
+          await verify();
+          try {
+            const reply = await nodeReport(
+              run,
+              executionContextId,
+              spec,
+              verify,
+              c,
+            );
+            if (c.op !== "wait" || reply.ready) {
+              checkDeadline();
+              return reply;
+            }
+          } catch (e) {
+            if (
+              c.op !== "wait" ||
+              !["NO_MATCH", "NOT_VISIBLE"].includes(e.code)
+            )
+              throw e;
+            if (c.until === "gone") {
+              await verify();
+              checkDeadline();
+              return { op: "wait", dispatched: false, ready: true };
+            }
+          }
+          if (performance.now() >= end) throw issue("TIMEOUT");
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+      const inspect = async (target) => {
+        const spec = locator(target);
+        if (c.element || c.table)
+          return nodeReport(
+            run,
+            executionContextId,
+            c.table
+              ? { ...spec, table: true }
+              : {
+                  ...spec,
+                  element: {
+                    ownership: c.element.ownership === true,
+                    levels: c.element.levels,
+                    fast: c.element.fast === true,
+                  },
+                },
+            verify,
+          );
+        const { result, exceptionDetails } = await run("Runtime.evaluate", {
+          expression:
+            "(" + structureTree.toString() + ")(" + JSON.stringify(spec) + ")",
+          contextId: executionContextId,
+          returnByValue: true,
+        });
+        if (exceptionDetails || !result.value) throw issue("INSPECTION_FAILED");
+        if (result.value.error) throw issue(result.value.error);
+        return result.value;
+      };
+      if (c.batch) {
+        const items = new Array(c.batch.length);
+        const started = performance.now();
+        await parallel(
+          c.batch,
+          async (target, i) => {
+            if (performance.now() - started > 80000) {
+              items[i] = { ok: false, code: "TIMEOUT" };
+              return;
+            }
+            try {
+              items[i] = { ok: true, structure: await inspect(target) };
+            } catch (e) {
+              items[i] = { ok: false, code: issue(e).code };
+            }
+          },
+          2,
+        );
+        await verify();
+        return {
+          items,
+          sampling: "independent",
+          completed: items.filter((v) => v.ok).length,
+          incomplete: items.some((v) => !v.ok || v.structure?.truncated),
+        };
+      }
+      const structure = await inspect(c.structure);
+      await verify();
+      return { structure };
     }
     const {
       result: { value: info },
@@ -705,7 +801,11 @@ async function execute(c, session, expectedOrigin) {
   } finally {
     if (target === dest) {
       if (session !== ws) await release();
-      else idle = setTimeout(release, 30000);
+      else
+        idle = setTimeout(
+          release,
+          Math.max(30000, (probe?.collectUntil ?? 0) - performance.now() + 100),
+        );
     }
   }
 }
@@ -765,23 +865,32 @@ function structureTree({
             checkVisibilityCSS: true,
           })
         )
-          return { error: "未找到可见元素" };
+          return { error: "NOT_VISIBLE 未找到可见元素" };
         scope = enter(root);
-        if (!scope) return { error: "无法进入该容器" };
+        if (!scope)
+          return {
+            error:
+              root.localName === "iframe"
+                ? "CROSS_ORIGIN 无法进入该容器"
+                : "NO_OPEN_ROOT 无法进入该容器",
+          };
       }
       let matches;
       try {
         matches = scope.querySelectorAll(part.trim());
       } catch {
-        return { error: "选择器无效" };
+        return { error: "INVALID_SELECTOR 选择器无效" };
       }
       if (matches.length !== 1)
         return {
-          error: matches.length ? "选择器匹配多个节点" : "未找到可见元素",
+          error: matches.length
+            ? "MULTIPLE 选择器匹配多个节点"
+            : "NO_MATCH 未找到元素",
         };
       root = matches[0];
     }
   }
+  if (!root) return { error: "NO_MATCH 未找到元素" };
   if (table) return ["table", "tr"].includes(root.localName) ? root : null;
   function parentOf(el) {
     return el.parentElement || contexts.get(el.getRootNode()).host;
@@ -794,7 +903,7 @@ function structureTree({
     if (paths.has(el)) return paths.get(el);
     const parts = [];
     for (let n = el; n; n = n.parentElement) {
-      if (parts.length >= 48) return {};
+      if (parts.length >= 96) return {};
       let i = 1;
       for (let p = n.previousElementSibling; p; p = p.previousElementSibling)
         if (++i > 5000) return {};
@@ -803,14 +912,17 @@ function structureTree({
     const scope = el.getRootNode();
     const host = contexts.get(scope).host;
     const outer = host && path(host).selector;
-    if (host && !outer) return {};
+    if (host && !path(host).xpath) return {};
     const css =
       (outer ? outer + " >>> " : "") +
       parts.map((i) => ":nth-child(" + i + ")").join(">");
     const value = {
-      selector: css.length <= 1024 ? css : undefined,
-      xpath: parts.map((i) => "/*[" + i + "]").join(""),
+      selector: (!host || outer) && css.length <= 1024 ? css : undefined,
+      xpath:
+        (host ? path(host).xpath + " >>> " : "") +
+        parts.map((i) => "/*[" + i + "]").join(""),
     };
+    if (value.xpath.length > 1024) value.xpath = undefined;
     paths.set(el, value);
     return value;
   }
@@ -832,7 +944,7 @@ function structureTree({
     const chain = [],
       levels = [];
     let node = root;
-    while (node && chain.length < 24) {
+    while (node && chain.length < 64) {
       chain.push(node);
       const slot = node.assignedSlot;
       if (slot && !contexts.has(slot.getRootNode()))
@@ -856,12 +968,23 @@ function structureTree({
     const visible = (n) =>
       n.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
       n.getClientRects().length > 0;
-    if (!visible(root) || !box.width || !box.height) return null;
-    function hitTest() {
+    if (!visible(root) || !box.width || !box.height)
+      return { error: "NOT_VISIBLE 未找到可见元素" };
+    const roleOf = (n) =>
+      (n.getAttribute("role") || "")
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .find((r) => roles.includes(r)) || unknown;
+    const tagOf = (n) => (tags.includes(n.localName) ? n.localName : "other");
+    let cover = null,
+      hitNode = null;
+    function hitTest(px, py) {
       if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight)
         return "outside";
       let scope = root.getRootNode(),
-        expected = root;
+        expected = root,
+        actual;
       while (scope) {
         const c = contexts.get(scope);
         if (!c || !c.sx || !c.sy) return unknown;
@@ -870,18 +993,66 @@ function structureTree({
           (py - c.y) / c.sy,
         );
         if (!hit) return unknown;
+        actual ??= hit;
         if (
           hit !== expected &&
           !expected.contains(hit) &&
           hit.assignedSlot !== expected
-        )
+        ) {
+          cover ??= { tag: tagOf(hit), role: roleOf(hit) };
           return getComputedStyle(expected).pointerEvents === "none"
             ? "ignored"
             : "blocked";
+        }
         expected = c.host;
         scope = expected?.getRootNode();
       }
+      hitNode = actual;
       return "hit";
+    }
+    const center = hitTest(px, py);
+    let point = center === "hit" ? { x: px, y: py } : null;
+    if (!point && x === undefined) {
+      let left = Math.max(0, box.x),
+        top = Math.max(0, box.y),
+        right = Math.min(innerWidth, box.x + box.width),
+        bottom = Math.min(innerHeight, box.y + box.height);
+      for (const n of chain.slice(1)) {
+        const b = bounds(n),
+          s = getComputedStyle(n);
+        if (n.localName === "iframe" || s.overflowX !== "visible") {
+          left = Math.max(left, b.x);
+          right = Math.min(right, b.x + b.width);
+        }
+        if (n.localName === "iframe" || s.overflowY !== "visible") {
+          top = Math.max(top, b.y);
+          bottom = Math.min(bottom, b.y + b.height);
+        }
+      }
+      if (right > left && bottom > top) {
+        for (const [u, v] of [
+          [0.5, 0.5],
+          [0.1, 0.1],
+          [0.9, 0.9],
+          [0.9, 0.1],
+          [0.1, 0.9],
+          [0.1, 0.5],
+          [0.9, 0.5],
+          [0.5, 0.1],
+          [0.5, 0.9],
+        ]) {
+          const xx = left + (right - left) * u,
+            yy = top + (bottom - top) * v;
+          if (hitTest(xx, yy) === "hit") {
+            point = { x: xx, y: yy };
+            break;
+          }
+        }
+      }
+    }
+    function aria(n, k) {
+      const a = n.getAttribute("aria-" + k);
+      return a === "true" ? true : a === "false" ? false : unknown;
     }
     let row = -1,
       tableIndex = -1;
@@ -909,6 +1080,20 @@ function structureTree({
         role,
         visible: visible(n),
         disabled,
+        selected: n.matches("option") ? n.selected : aria(n, "selected"),
+        checked: n.matches("input[type=checkbox],input[type=radio]")
+          ? n.checked
+          : aria(n, "checked"),
+        expanded: n.matches("details") ? n.open : aria(n, "expanded"),
+        busy: aria(n, "busy"),
+        scroll: {
+          left: n.scrollLeft,
+          top: n.scrollTop,
+          width: n.scrollWidth,
+          height: n.scrollHeight,
+          clientWidth: n.clientWidth,
+          clientHeight: n.clientHeight,
+        },
         pointerEvents: style.pointerEvents !== "none",
         control: native || controls.includes(role) || n.tabIndex >= 0,
         scrollX: scrollable("overflowX") && n.scrollWidth > n.clientWidth,
@@ -935,7 +1120,49 @@ function structureTree({
       )
         tableIndex = level;
     }
-    const info = { levels, truncated, rect: box, hit: hitTest() };
+    const info = {
+      levels,
+      truncated,
+      rect: box,
+      hit: center,
+      cover,
+      point,
+      partialHit: !!point && center !== "hit",
+      hitTarget: hitNode
+        ? { tag: tagOf(hitNode), role: roleOf(hitNode) }
+        : unknown,
+    };
+    if (
+      hitNode?.shadowRoot ||
+      hitNode?.matches("iframe,frame,object,embed") ||
+      root.matches("iframe,frame,object,embed")
+    )
+      info.independentChild = true;
+    const interactive =
+      'iframe,frame,object,embed,a[href],button,input,textarea,select,option,label,summary,[contenteditable],[tabindex],[role="button"],[role="link"],[role="option"],[role="menuitem"],[role="checkbox"],[role="switch"]';
+    const descendants = [];
+    for (
+      let child = hitNode;
+      child && child !== root;
+      child = child.parentElement
+    ) {
+      if (
+        child.matches(interactive) ||
+        child.shadowRoot ||
+        descendants.length >= 64
+      ) {
+        info.independentChild = true;
+        break;
+      }
+      descendants.push(child);
+    }
+    if (!point)
+      info.issue =
+        center === "outside"
+          ? "OUTSIDE"
+          : center === "blocked"
+            ? "OCCLUDED"
+            : "NOT_HITTABLE";
     if (element.ownership) {
       const key = row < 0 ? null : chain[row].getAttribute("data-row-key");
       info.ownership = {
@@ -953,7 +1180,26 @@ function structureTree({
                 : "other",
       };
     }
-    return [info, ...chain];
+    const list = [info, ...chain];
+    const rowEl = chain.find((n) => n.matches("tr,[role=row],[data-row-key]"));
+    const rowKey = rowEl?.getAttribute("data-row-key");
+    list.row = rowEl;
+    list.hitNode = hitNode;
+    descendants.forEach((child, i) => (list["desc" + i] = child));
+    list.descCount = descendants.length;
+    list.stillMatches = (next) =>
+      Array.isArray(next) &&
+      chain.length === next.length - 1 &&
+      chain.every((el, i) => el.isConnected && el === next[i + 1]) &&
+      rowEl === next.row &&
+      rowEl?.getAttribute("data-row-key") === rowKey &&
+      hitNode === next.hitNode &&
+      descendants.length === next.descCount &&
+      descendants.every(
+        (child, i) => child.isConnected && child === next["desc" + i],
+      ) &&
+      JSON.stringify(info) === JSON.stringify(next[0]);
+    return list;
   }
   function describe(el) {
     const c = contexts.get(el.getRootNode());
@@ -1025,7 +1271,7 @@ function structureTree({
     return node;
   }
   const tree = root && visit(root, depth);
-  if (!tree) return { error: "未找到可见元素" };
+  if (!tree) return { error: "NOT_VISIBLE 未找到可见元素" };
   const ancestors = [];
   let parent = parentOf(root);
   for (let i = 0; parent && i < 12; i++, parent = parentOf(parent)) {
@@ -1063,7 +1309,7 @@ async function verifyProbe(p, run) {
   const current = tree.frameTree.frame;
   if (
     probe !== p ||
-    performance.now() >= p.deadline ||
+    performance.now() >= p.collectUntil ||
     !tab.active ||
     tab.windowId !== p.windowId ||
     tab.pendingUrl ||
@@ -1077,6 +1323,45 @@ async function verifyProbe(p, run) {
     throw Error("诊断已失效");
   }
 }
+function freezeProbe(p) {
+  if (probe !== p || p.expired) return;
+  p.expired = true;
+  for (const { row } of p.pending.values()) row.state = "timeout";
+  p.pending.clear();
+  // Keep page navigation notifications for the read-only collection window.
+  chrome.debugger.sendCommand(p.dest, "Network.disable").catch(() => {});
+  clearTimeout(p.timer);
+  p.timer = setTimeout(
+    () => {
+      if (probe === p) clearProbe();
+    },
+    Math.max(0, p.collectUntil - performance.now()),
+  );
+}
+function probeReport(p, stopping) {
+  const targets = p.groups.map((g) => {
+    const rows = structuredClone(g.rows).map((row) => ({
+      ...row,
+      state: stopping && row.state === "pending" ? "incomplete" : row.state,
+      fields: Object.keys(g.config.fields).map((k) => row.fields[k] ?? null),
+    }));
+    const count = (state) => rows.filter((row) => row.state === state).length;
+    return {
+      count: rows.length,
+      missing: !rows.length,
+      overflow: g.overflow,
+      pending: count("pending"),
+      completed: count("finished"),
+      failed: count("failed"),
+      redirected: count("redirect"),
+      timedOut: count("timeout"),
+      incomplete: count("incomplete"),
+      expired: p.expired,
+      rows,
+    };
+  });
+  return p.options.targets ? { expired: p.expired, targets } : targets[0];
+}
 async function diagnose(options, tab, page, dest, run) {
   if (!tab.active || tab.pendingUrl) throw Error("请选择活动页");
   if (options.op === "start") {
@@ -1089,117 +1374,38 @@ async function diagnose(options, tab, page, dest, run) {
       maxResourceBufferSize: 262144,
       maxTotalBufferSize: 1048576,
     });
+    const expiresMs = options.durationMs ?? 30000;
+    const deadline = performance.now() + expiresMs;
     const p = (probe = {
       dest,
       windowId: tab.windowId,
       frame: page.id,
       loader: page.loaderId,
-      deadline: performance.now() + 30000,
+      deadline,
+      collectUntil: deadline + 30000,
       options,
       id: crypto.randomUUID(),
       pending: new Map(),
-      rows: [],
-      overflow: false,
+      expired: false,
+      groups: (options.targets ?? [options]).map((config) => ({
+        config,
+        rows: [],
+        overflow: false,
+        methods: new Map(),
+      })),
     });
-    p.timer = setTimeout(() => {
-      if (probe === p) clearProbe();
-    }, 30000);
+    p.timer = setTimeout(() => freezeProbe(p), expiresMs);
     await verifyProbe(p, run);
-    return { id: p.id, expiresMs: 30000 };
+    return { id: p.id, expiresMs, collectMs: 30000 };
   }
   const p = probe;
-  if (!p || p.id !== options.id || p.dest !== dest) throw Error("诊断已失效");
+  if (!p || p.id !== options.id || p.dest !== dest)
+    throw Error("EXPIRED 诊断已失效");
   await verifyProbe(p, run);
-  const out = {
-    count: p.rows.length,
-    pending: p.pending.size,
-    overflow: p.overflow,
-    rows: structuredClone(p.rows).map((row) => ({
-      ...row,
-      fields: Object.keys(p.options.fields).map(
-        (key) => row.fields[key] ?? null,
-      ),
-    })),
-  };
+  if (performance.now() >= p.deadline) freezeProbe(p);
+  const report = probeReport(p, options.op === "stop");
   if (options.op === "stop") await clearProbe();
-  return out;
-}
-
-function classify(fields, group, source, valid = true) {
-  const output = {};
-  for (const [key, expected] of Object.entries(fields)) {
-    if (!key.startsWith(group + ".")) continue;
-    let value = source;
-    if (valid)
-      for (const part of key.split(".").slice(1)) {
-        if (
-          !value ||
-          typeof value !== "object" ||
-          value instanceof NumericKind ||
-          !Object.hasOwn(value, part)
-        ) {
-          value = undefined;
-          break;
-        }
-        value = value[part];
-      }
-    const actual = !valid
-      ? "unavailable"
-      : value === undefined
-        ? "missing"
-        : value === null
-          ? "null"
-          : Array.isArray(value)
-            ? "array"
-            : value instanceof NumericKind
-              ? "number"
-              : typeof value;
-    output[key] = {
-      expected,
-      actual,
-      match: valid ? expected === actual : null,
-      ...(value instanceof NumericKind ? { numberKind: value.kind } : {}),
-    };
-  }
-  return output;
-}
-// Classify the original JSON token before a rounded Number can look integral.
-class NumericKind {
-  constructor(value, raw) {
-    this.kind = !Number.isFinite(value)
-      ? "outOfRange"
-      : !raw
-        ? "unknown"
-        : /[eE]/.test(raw)
-          ? "exponent"
-          : raw.includes(".")
-            ? "decimal"
-            : Number.isSafeInteger(value)
-              ? "safeInteger"
-              : "unsafeInteger";
-  }
-}
-function jsonTypes(fields, group, text, meta) {
-  meta.format = "unavailable";
-  if (typeof text === "string" && text.length <= 65536) {
-    try {
-      const data = JSON.parse(text, (_, v, ctx) =>
-        typeof v === "number" ? new NumericKind(v, ctx?.source) : v,
-      );
-      meta.format = "json";
-      if (
-        data &&
-        typeof data === "object" &&
-        !Array.isArray(data) &&
-        !(data instanceof NumericKind)
-      )
-        meta.topLevelCount = Object.keys(data).length;
-      return classify(fields, group, data);
-    } catch (err) {
-      if (err instanceof SyntaxError) meta.format = "nonJson";
-    }
-  }
-  return classify(fields, group, null, false);
+  return report;
 }
 // Compare CDP's network string directly. URL.search drops a bare '?'.
 function urlShape(request, url, base) {
@@ -1224,7 +1430,7 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
   const p = probe;
   if (!p || source.tabId !== p.dest.tabId || source.sessionId) return;
   if (
-    performance.now() >= p.deadline ||
+    performance.now() >= p.collectUntil ||
     (event === "Page.frameNavigated" && !e.frame.parentId) ||
     (event === "Page.documentOpened" && e.frame.id === p.frame) ||
     (event === "Page.frameDetached" && e.frameId === p.frame) ||
@@ -1240,7 +1446,11 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
     return;
   }
   if (!event.startsWith("Network.")) return;
-  const { fields, origin, path } = p.options;
+  if (p.expired || performance.now() >= p.deadline) {
+    freezeProbe(p);
+    return;
+  }
+  const { origin } = p.options;
   const id = e.requestId;
   const item = p.pending.get(id);
   if (event === "Network.requestWillBeSent") {
@@ -1256,36 +1466,50 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
     )
       return;
     const url = new URL(e.request.url);
-    if (url.origin !== origin || url.pathname !== path) return;
-    if (p.rows.length >= 10) {
-      p.overflow = true;
+    if (url.origin !== origin || url.username || url.password) return;
+    const g = p.groups.find((group) => url.pathname === group.config.path);
+    if (!g) return;
+    const { fields, path, compare } = g.config;
+    if (g.rows.length >= 10) {
+      g.overflow = true;
       return;
     }
     const method = e.request.method;
+    g.methods.set(method, (g.methods.get(method) || 0) + 1);
     const body = { format: "empty" };
     const row = {
       urlShape: urlShape(e.request, url, origin + path),
       body,
       response: { format: "unavailable" },
-      occurrence:
-        1 + p.rows.filter((previous) => previous.method === method).length,
+      occurrence: g.methods.get(method),
       state: "pending",
       method: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].includes(method)
         ? method
         : "other",
       fields: {
-        ...classify(fields, "query", Object.fromEntries(url.searchParams)),
+        ...queryTypes(fields, url.searchParams),
         ...(e.request.hasPostData
           ? jsonTypes(fields, "body", e.request.postData, body)
-          : classify(fields, "body", {})),
+          : jsonTypes(fields, "body", null, body, true)),
       },
     };
-    p.rows.push(row);
-    p.pending.set(id, { row, start: e.timestamp });
+    g.rows.push(row);
+    if (compare)
+      row.integer = {
+        requestResponse: "unavailable",
+        react: "unavailable",
+        reason: "noDirectRowBinding",
+      };
+    p.pending.set(id, {
+      row,
+      start: e.timestamp,
+      fields,
+      compare: method === "POST" && body.format === "json" ? compare : null,
+    });
     return;
   }
   if (!item) return;
-  const { row, start } = item;
+  const { row, start, fields, compare } = item;
   if (event === "Network.responseReceived") {
     row.status = e.response.status;
     item.json = /[/+]json$/i.test(e.response.mimeType);
@@ -1296,7 +1520,17 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
     return;
   row.ms = Math.round((e.timestamp - start) * 1000);
   const failed = event === "Network.loadingFailed";
-  let types = classify(fields, "response", null, false);
+  function valid() {
+    if (probe !== p || p.expired || p.pending.get(id) !== item) return false;
+    if (performance.now() >= p.deadline) {
+      freezeProbe(p);
+      return false;
+    }
+    return true;
+  }
+  let types = jsonTypes(fields, "response", null, {}),
+    meta,
+    comparison = "unavailable";
   if (
     !failed &&
     item.json &&
@@ -1309,13 +1543,38 @@ chrome.debugger.onEvent.addListener(async (source, event, e) => {
         "Network.getResponseBody",
         { requestId: id },
       );
-      if (!result.base64Encoded)
-        types = jsonTypes(fields, "response", result.body, row.response);
+      if (!valid()) return;
+      if (!result.base64Encoded) {
+        meta = {};
+        types = jsonTypes(fields, "response", result.body, meta);
+        if (
+          compare &&
+          meta.format === "json" &&
+          row.status >= 200 &&
+          row.status < 300 &&
+          valid()
+        ) {
+          const data = await chrome.debugger.sendCommand(
+            p.dest,
+            "Network.getRequestPostData",
+            { requestId: id },
+          );
+          if (!valid()) return;
+          comparison = sameInteger(compare, data.postData, result.body);
+        }
+      }
     } catch {}
   }
-  if (probe !== p || p.pending.get(id) !== item) return;
+  if (!valid()) return;
+  if (meta) row.response = meta;
+  if (row.integer) row.integer.requestResponse = comparison;
   Object.assign(row.fields, types);
-  row.state = failed ? "failed" : "finished";
+  row.state =
+    failed || !row.status || row.status >= 400
+      ? "failed"
+      : row.status >= 300 && row.status < 400 && row.status !== 304
+        ? "redirect"
+        : "finished";
   p.pending.delete(id);
 });
 
@@ -1431,7 +1690,7 @@ function tableLayout() {
     rows.push(item);
   }
   const incomplete = scanned < count;
-  return [
+  const list = [
     {
       parents,
       parentsTruncated: !!parent,
@@ -1453,6 +1712,28 @@ function tableLayout() {
     },
     ...refs,
   ];
+  const stamp = (el) => {
+    const rect = el.getBoundingClientRect();
+    return [
+      el.getAttribute("data-row-key"),
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height,
+    ];
+  };
+  const initial = refs.map(stamp);
+  list.stillMatches = (next) =>
+    Array.isArray(next) &&
+    list.length === next.length &&
+    refs.every(
+      (el, i) =>
+        el.isConnected &&
+        el === next[i + 1] &&
+        stamp(el).every((v, k) => v === initial[i][k]),
+    ) &&
+    JSON.stringify(list[0]) === JSON.stringify(next[0]);
+  return list;
 }
 
 // Only own data descriptors. Never invoke a getter, React component or handler.
@@ -1510,7 +1791,13 @@ function bindingSummary(eye, handlerNames) {
       ? null
       : typeof read(host, "onClick") === "function";
   }
-  const mismatch = host && f.value && h.suffix !== f.suffix;
+  const mismatch =
+    !!f.value &&
+    (h.status !== "ok" ||
+      !h.suffix ||
+      !f.suffix ||
+      h.suffix !== f.suffix ||
+      (h.kind === "props") !== (f.kind === "fiber"));
   const fiber = mismatch ? null : f.value;
   const diagnostic = {
     hostKey: h.kind,
@@ -1686,30 +1973,78 @@ function bindingSummary(eye, handlerNames) {
       }
       const other = alt(parent);
       if (parent === a) return unresolved("cycle");
-      if (
-        b &&
-        (up(b) === parent ||
-          (other && read(parent, "child") === read(other, "child")))
-      ) {
-        const first = position(parent, a, b),
-          second = other ? position(other, a, b) : 0;
-        if (first < 0 || second < 0) return unresolved("childAmbiguous");
-        if (!first || (other && !second)) return unresolved("childMissing");
-        if (first === second || !other) {
-          if (!fixed) fixed = first === 1 ? left : right;
-          if (!fixed) return unresolved("branchUnavailable");
-        } else if (first === 2 || second === 1) {
-          const tmp = left;
-          left = right;
-          right = tmp;
-        }
-      } else if (b && up(b) !== other) return unresolved("parentMismatch");
+      if (b && up(b) !== parent && up(b) !== other)
+        return unresolved("parentMismatch");
+      const first = position(parent, a, b);
+      const second = other ? position(other, a, b) : 0;
+      if (first < 0 || second < 0) return unresolved("childAmbiguous");
+      if (!first && !second) return unresolved("childMissing");
+      if (b && other && (!first || !second)) return unresolved("childMissing");
+      if (first === second || !other) {
+        if (!fixed) fixed = first === 1 ? left : right;
+        if (!fixed) return unresolved("branchUnavailable");
+      } else if (first === 2 || second === 1) {
+        const tmp = left;
+        left = right;
+        right = tmp;
+      }
       a = parent;
       b = other;
     }
     return unresolved("depthLimit");
   }
-  if (fiber) current(fiber, 0);
+  const mountedHost = fiber ? current(fiber, 0) : null;
+  if (mountedHost && read(mountedHost, "stateNode") !== node)
+    unresolved("hostMismatch");
+  diagnostic.hostRootStatus = diagnostic.rootStatus;
+  diagnostic.componentRootStatus = "notChecked";
+  function boundary(f) {
+    return (
+      [3, 4, 5, 6, 26, 27].includes(read(f, "tag")) ||
+      typeof read(f, "type") === "string"
+    );
+  }
+  // Trace only the mounted child of each ancestor. Never borrow records
+  // above a different host or portal even when an alternate is available.
+  function nearest() {
+    if (!mountedHost || diagnostic.hostRootStatus !== "resolved") return null;
+    let child = mountedHost;
+    for (let n = 1; n <= 64; n++) {
+      const parent = up(child);
+      if (!parent || boundary(parent)) {
+        diagnostic.componentRootStatus = "boundary";
+        return null;
+      }
+      const mounted = current(parent, n);
+      diagnostic.componentRootStatus = diagnostic.rootStatus;
+      if (!mounted) return null;
+      if (boundary(mounted)) {
+        diagnostic.componentRootStatus = "boundary";
+        return null;
+      }
+      if (position(mounted, child, null) !== 1) {
+        diagnostic.componentRootStatus = "childMissing";
+        unresolved("childMissing");
+        return null;
+      }
+      const other = alt(mounted);
+      if (other && boundary(other)) {
+        diagnostic.componentRootStatus = "boundary";
+        return null;
+      }
+      const data = props(mounted),
+        prior = props(other);
+      if (
+        (data && Object.hasOwn(data, "record")) ||
+        (prior && Object.hasOwn(prior, "record"))
+      )
+        return { mounted, n };
+      child = mounted;
+    }
+    diagnostic.componentRootStatus = "depthLimit";
+    return null;
+  }
+  const nearestRecord = nearest();
   if (eye === "element") {
     const describe = (props) => {
       if (!props) return "unknown";
@@ -1736,31 +2071,19 @@ function bindingSummary(eye, handlerNames) {
       alternateRecord: "unknown",
       componentLevel: null,
     };
-    if (!fiber) return summary;
-    for (let n = 1, f = up(fiber); f && n <= 20; f = up(f), n++) {
-      if (read(f, "tag") === 3) {
-        summary.currentRecord = "missing";
-        break;
-      }
-      if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
-      const mounted = current(f, n);
-      if (!mounted) return summary;
-      const left = describe(props(mounted)),
-        right = alt(mounted) ? describe(props(alt(mounted))) : "missing";
-      if (left === "missing" && right === "missing") continue;
-      summary.currentRecord = left;
-      summary.alternateRecord = alt(mounted) ? right : "unknown";
+    if (nearestRecord) {
+      const { mounted, n } = nearestRecord;
+      summary.currentRecord = describe(props(mounted));
+      summary.alternateRecord = alt(mounted)
+        ? describe(props(alt(mounted)))
+        : "unknown";
       summary.componentLevel = n;
-      return summary;
     }
     return summary;
   }
-  for (let level = 1, f = up(fiber); f && level <= 20; level++, f = up(f)) {
-    if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
-    if (!present(record(props(f))) && !present(record(props(alt(f))))) continue;
-    result.componentLevel = level;
-    const mounted = current(f, level);
-    if (!mounted) break;
+  if (nearestRecord) {
+    const { mounted, n } = nearestRecord;
+    result.componentLevel = n;
     const a = record(props(mounted)),
       b = record(props(alt(mounted)));
     result.current = summary(a);
@@ -1776,7 +2099,6 @@ function bindingSummary(eye, handlerNames) {
       if (checks.includes(false)) result.idsMatch = false;
       else if (checks.length && checks.every(Boolean)) result.idsMatch = true;
     }
-    break;
   }
   return result;
 }
@@ -1878,36 +2200,42 @@ function fixedBinding(value) {
     };
   }
   const d = value.diagnostic;
-  const rootStatus = [
-    "resolved",
-    "rendererMismatch",
-    "noFiber",
-    "notChecked",
-    "disconnected",
-    "rootUnavailable",
-    "rootMismatch",
-    "branchUnavailable",
-    "cycle",
-    "alternateMismatch",
-    "childAmbiguous",
-    "childMissing",
-    "parentMismatch",
-    "depthLimit",
-  ].includes(d?.rootStatus)
-    ? d.rootStatus
-    : "unknown";
+  const rootKind = (status) =>
+    [
+      "boundary",
+      "hostMismatch",
+      "resolved",
+      "rendererMismatch",
+      "noFiber",
+      "notChecked",
+      "disconnected",
+      "rootUnavailable",
+      "rootMismatch",
+      "branchUnavailable",
+      "cycle",
+      "alternateMismatch",
+      "childAmbiguous",
+      "childMissing",
+      "parentMismatch",
+      "depthLimit",
+    ].includes(status)
+      ? status
+      : "unknown";
+  const rootStatus = rootKind(d?.rootStatus);
   const candidates = {
     attached: candidate(d?.candidates?.attached),
     alternate: candidate(d?.candidates?.alternate),
   };
   const rootLevel =
-    Number.isInteger(d?.rootLevel) && d.rootLevel >= 0 && d.rootLevel <= 20
+    Number.isInteger(d?.rootLevel) && d.rootLevel >= 0 && d.rootLevel <= 64
       ? d.rootLevel
       : null;
   const n = value.componentLevel;
   return {
     ...bindingMetadata(value.diagnostic),
     rootStatus,
+    hostRootStatus: rootKind(d?.hostRootStatus),
+    componentRootStatus: rootKind(d?.componentRootStatus),
     rootLevel,
     candidates,
     host: summary(value.host),
@@ -1916,7 +2244,7 @@ function fixedBinding(value) {
     alternate: summary(value.alternate),
     sameRecord: flag(value.sameRecord),
     idsMatch: flag(value.idsMatch),
-    componentLevel: Number.isInteger(n) && n >= 1 && n <= 20 ? n : null,
+    componentLevel: Number.isInteger(n) && n >= 1 && n <= 64 ? n : null,
   };
 }
 
@@ -1986,6 +2314,8 @@ function fixedElementReact(value, failure) {
   return {
     ...bindingMetadata(value?.diagnostic, failure),
     rootStatus: evidence?.rootStatus ?? "unknown",
+    hostRootStatus: evidence?.hostRootStatus ?? "unknown",
+    componentRootStatus: evidence?.componentRootStatus ?? "unknown",
     rootLevel: evidence?.rootLevel ?? null,
     candidates: evidence?.candidates ?? null,
     handlerStatus:
@@ -1999,10 +2329,116 @@ function fixedElementReact(value, failure) {
     currentRecord: kind(value?.currentRecord),
     alternateRecord: kind(value?.alternateRecord),
     componentLevel:
-      Number.isInteger(level) && level >= 1 && level <= 20 ? level : "unknown",
+      Number.isInteger(level) && level >= 1 && level <= 64 ? level : "unknown",
   };
 }
-async function nodeReport(run, executionContextId, structure) {
+// Compare identities inside the original main-world object group. Neither
+// the references nor any field material are serialized or cached on the page.
+function bindingStamp(previous) {
+  const read = (o, k) => {
+    if (!o || typeof o !== "object") return;
+    const d = Object.getOwnPropertyDescriptor(o, k);
+    return d && Object.hasOwn(d, "value") ? d.value : undefined;
+  };
+  const parts = [];
+  for (const key of Object.getOwnPropertyNames(this)) {
+    if (!/^__react(Props|EventHandlers|Fiber|InternalInstance)\$/.test(key))
+      continue;
+    const v = read(this, key);
+    parts.push(key, v);
+    if (!v) continue;
+    const fiber =
+      key.startsWith("__reactFiber") ||
+      key.startsWith("__reactInternalInstance");
+    for (const side of [v, read(v, "alternate")]) {
+      let n = side;
+      for (let i = 0; n && i < 64; i++, n = read(n, "return")) {
+        if (
+          i &&
+          ([3, 4, 5, 6, 26, 27].includes(read(n, "tag")) ||
+            typeof read(n, "type") === "string")
+        )
+          break;
+        const data = fiber ? read(n, "memoizedProps") : n;
+        const record = read(data, "record");
+        parts.push(
+          n,
+          data,
+          record,
+          read(record, "id"),
+          read(record, "memberId"),
+        );
+        if (!fiber || record) break;
+      }
+    }
+  }
+  if (!previous) return parts;
+  if (parts.length !== previous.length) return false;
+  for (let i = 0; i < parts.length; i++)
+    if (parts[i] !== previous[i]) return false;
+  return true;
+}
+async function parallel(items, fn, width = 4) {
+  let next = 0,
+    problem;
+  async function take() {
+    while (!problem && next < items.length) {
+      const i = next++;
+      try {
+        await fn(items[i], i);
+      } catch (e) {
+        problem = e;
+      }
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(items.length, width) }, take),
+  );
+  if (problem) throw problem;
+}
+const safeErrors = {
+  NO_MATCH: "未找到元素",
+  MULTIPLE: "选择器匹配多个节点",
+  NOT_VISIBLE: "未找到可见元素",
+  OCCLUDED: "命中遮挡",
+  NOT_HITTABLE: "无法命中元素",
+  OUTSIDE: "超出视口",
+  STALE: "目标或页面已变化",
+  CROSS_ORIGIN: "无法进入跨域容器",
+  NO_OPEN_ROOT: "无法进入该容器",
+  INVALID_SELECTOR: "选择器无效",
+  TIMEOUT: "超时",
+  DISABLED: "控件已禁用",
+  NOT_EDITOR: "非普通可编辑文本框",
+  UNVERIFIED: "无法确认绑定",
+  WRONG_KIND: "请选择表格或行",
+  INPUT_UNCONFIRMED: "输入结果未确认，不要重放",
+  ACTION_UNCERTAIN: "动作已发送，结果未知，不要重放",
+  NESTED_CONTROL: "请直接选中命中的子控件，开放影子根请用 >>> 进入",
+  WRONG_ORIGIN: "来源改变",
+  INSPECTION_FAILED: "诊断失败",
+};
+function issue(error, kind = "元素") {
+  const code = String(error?.message ?? error).split(" ")[0];
+  const safe = Object.hasOwn(safeErrors, code) ? code : "INSPECTION_FAILED";
+  return Object.assign(Error(safe + " " + kind + " " + safeErrors[safe]), {
+    code: safe,
+  });
+}
+
+async function nodeReport(send, executionContextId, structure, verify, action) {
+  let dispatched = false;
+  const deadline = performance.now() + (structure.table ? 90000 : 12000);
+  const run = (method, params) => {
+    if (
+      !dispatched &&
+      performance.now() > deadline &&
+      method !== "Runtime.releaseObjectGroup"
+    )
+      throw Error("TIMEOUT");
+    return send(method, params);
+  };
+
   const objectGroup = "inspect-" + crypto.randomUUID();
   async function call(objectId, fn, params = {}) {
     return (
@@ -2021,7 +2457,19 @@ async function nodeReport(run, executionContextId, structure) {
       contextId: executionContextId,
       objectGroup,
     });
-    if (root.exceptionDetails) throw Error("结构检查失败");
+    if (root.exceptionDetails) throw Error("INSPECTION_FAILED");
+    if (root.result.subtype === "null")
+      throw Error(structure.table ? "WRONG_KIND" : "NOT_VISIBLE");
+    if (!["node", "array"].includes(root.result.subtype)) {
+      const error = await call(
+        root.result.objectId,
+        function () {
+          return this.error;
+        },
+        { returnByValue: true },
+      );
+      throw Error(error.value || "NO_MATCH");
+    }
     const list = structure.element
       ? root.result
       : root.result.subtype === "node"
@@ -2042,16 +2490,258 @@ async function nodeReport(run, executionContextId, structure) {
         { returnByValue: true },
       )
     ).value;
+    const resolved = new Map();
+    async function main(ref) {
+      if (!resolved.has(ref))
+        resolved.set(
+          ref,
+          (async () => {
+            const { node } = await run("DOM.describeNode", {
+              objectId: ref,
+              depth: 0,
+            });
+            const { object } = await run("DOM.resolveNode", {
+              backendNodeId: node.backendNodeId,
+              objectGroup,
+            });
+            return object.objectId;
+          })(),
+        );
+      return resolved.get(ref);
+    }
+    const guards = [];
+    async function capture(ref) {
+      const id = await main(ref);
+      const stamp = await call(id, bindingStamp, { throwOnSideEffect: true });
+      if (stamp.subtype !== "array") throw Error("UNVERIFIED");
+      guards.push({ id, stamp: stamp.objectId });
+    }
     let index = 1;
-    async function inspect(ref, eye, level) {
-      const { node } = await run("DOM.describeNode", {
-        objectId: ref,
-        depth: 0,
+    const jobs = [],
+      watch = [];
+    if (structure.element) {
+      if (action && action.op !== "wait") {
+        for (let i = 0; i < report.levels.length; i++)
+          watch.push(refs.get(String(i + 1)));
+      } else watch.push(refs.get("1"));
+      const row = refs.get("row");
+      if (row && (!action || action.op === "wait") && row !== watch[0])
+        watch.push(row);
+      const limit = action
+        ? report.levels.length
+        : (structure.element.levels ?? (structure.element.fast ? 3 : 24));
+      if (report.levels.length > limit) report.truncated = true;
+      report.levels = report.levels.slice(0, limit);
+      for (const level of report.levels) {
+        level.nativeEvents = "unknown";
+        level.react = fixedElementReact(
+          null,
+          structure.element.fast ? "skipped" : "inspectionFailed",
+        );
+        jobs.push({ ref: refs.get(String(index++)), level, eye: "element" });
+      }
+      report.fast = structure.element.fast === true;
+      report.omitted = report.fast ? ["nativeEvents", "react"] : [];
+    } else {
+      for (const row of report.rows) {
+        const ref = refs.get(String(index++));
+        watch.push(ref);
+        jobs.push({ row, ref, eye: false });
+        for (const level of row.eye.levels)
+          jobs.push({ level, ref: refs.get(String(index++)), eye: true });
+      }
+    }
+    await parallel(watch, capture);
+    // The target and its ancestors may handle a decorative SVG click.
+    // Only intervening descendants could divert this action.
+    async function nestedControl() {
+      if (report.independentChild) return true;
+      let nested = false;
+      const children = [];
+      for (let i = 0; refs.has("desc" + i); i++)
+        children.push(refs.get("desc" + i));
+      await parallel(children, async (ref) => {
+        const objectId = await main(ref);
+        const [{ listeners }, react] = await Promise.all([
+          run("DOMDebugger.getEventListeners", { objectId, depth: 1 }),
+          call(
+            objectId,
+            function () {
+              for (const key of Object.getOwnPropertyNames(this)) {
+                if (!/^__react(Props|EventHandlers)\$/.test(key)) continue;
+                const d = Object.getOwnPropertyDescriptor(this, key);
+                if (!d || !Object.hasOwn(d, "value")) return null;
+                if (d.value == null) continue;
+                for (const event of ["onClick", "onClickCapture"]) {
+                  const h = Object.getOwnPropertyDescriptor(d.value, event);
+                  if (h && !Object.hasOwn(h, "value")) return null;
+                  if (typeof h?.value === "function") return true;
+                }
+              }
+              return false;
+            },
+            { returnByValue: true, throwOnSideEffect: true },
+          ),
+        ]);
+        if (listeners.some((l) => l.type === "click") || react.value === true)
+          nested = true;
+        else if (react.value !== false) throw Error("UNVERIFIED");
       });
-      const { object } = await run("DOM.resolveNode", {
-        backendNodeId: node.backendNodeId,
+      return nested;
+    }
+    async function stable() {
+      await verify();
+      await parallel(guards, async ({ id, stamp }) => {
+        const verdict = await call(id, bindingStamp, {
+          throwOnSideEffect: true,
+          arguments: [{ objectId: stamp }],
+          returnByValue: true,
+        });
+        if (verdict.value !== true) throw Error("STALE");
+      });
+      const validateList = await run("Runtime.callFunctionOn", {
+        objectId: list.objectId,
         objectGroup,
+        returnByValue: true,
+        functionDeclaration:
+          "function(spec){const node=(" +
+          structureTree.toString() +
+          ")(spec);return this.stillMatches(spec.table?(" +
+          tableLayout.toString() +
+          ").call(node):node)}",
+        arguments: [{ value: structure }],
       });
+      if (validateList.result?.value !== true) throw Error("STALE");
+    }
+    if (action) {
+      await stable();
+      const op = action.op;
+      const el = report.levels[0];
+      const disabled = report.levels.some((l) => l.disabled);
+      const busy = report.levels.some((l) => l.busy === true);
+      if (report.truncated) throw Error("UNVERIFIED");
+      const hit = !!report.point;
+      if (op === "wait") {
+        const until = action.until ?? "visible";
+        return {
+          op,
+          dispatched: false,
+          ready:
+            until === "visible" ||
+            (until === "enabled" && !disabled) ||
+            (until === "hit" && hit && !disabled && !(await nestedControl())) ||
+            (until === "idle" && !busy),
+        };
+      }
+      if (op === "scrollIntoView") {
+        dispatched = true;
+        const answer = await call(
+          refs.get("1"),
+          function () {
+            this.scrollIntoView({
+              block: "nearest",
+              inline: "nearest",
+              behavior: "instant",
+            });
+            return true;
+          },
+          { returnByValue: true },
+        );
+        if (answer.value !== true) throw Error("ACTION_UNCERTAIN");
+        return { op, dispatched: true, verified: false };
+      }
+      if (disabled) throw Error("DISABLED");
+      if (op === "click" && (await nestedControl()))
+        throw Error("NESTED_CONTROL");
+      if (!hit) throw Error(report.issue || "NOT_HITTABLE");
+      const { x, y } = report.point;
+      if (op === "click") {
+        await run("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        if (await nestedControl()) throw Error("NESTED_CONTROL");
+        await stable();
+        dispatched = true;
+        await run("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        });
+        await run("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        });
+        return { op, dispatched: true, verified: false };
+      }
+      const editor = refs.get("1");
+      const focus = await call(
+        editor,
+        function () {
+          if (
+            !this.matches(
+              'input[type="text" i],input:not([type]),input[type="search" i],textarea',
+            ) ||
+            this.readOnly ||
+            this.closest('[inert],[aria-disabled="true" i]') ||
+            this.matches(":disabled") ||
+            /password|one-time-code|cc-|token|secret|credential/i.test(
+              [this.autocomplete, this.name, this.id].join(" "),
+            )
+          )
+            return false;
+          this.focus({ preventScroll: true });
+          return this.matches(":focus");
+        },
+        { returnByValue: true },
+      );
+      if (focus.value !== true) throw Error("NOT_EDITOR");
+      await stable();
+      const monitor = await call(editor, function () {
+        if (
+          !this.matches(":focus") ||
+          this.readOnly ||
+          this.matches(":disabled") ||
+          !this.ownerDocument.hasFocus() ||
+          this.closest('[inert],[aria-disabled="true" i]') ||
+          /password|one-time-code|cc-|token|secret|credential/i.test(
+            [this.autocomplete, this.name, this.id].join(" "),
+          ) ||
+          !this.matches(
+            'input[type="text" i],input:not([type]),input[type="search" i],textarea',
+          )
+        )
+          return null;
+        let observed = false;
+        const listener = (e) => {
+          if (e.isTrusted && e.target === this && e.inputType === "insertText")
+            observed = true;
+        };
+        this.addEventListener("input", listener, true);
+        const cleanup = () => this.removeEventListener("input", listener, true);
+        setTimeout(cleanup, 2000);
+        return () => {
+          cleanup();
+          return observed;
+        };
+      });
+      if (monitor.type !== "function") throw Error("NOT_EDITOR");
+      dispatched = true;
+      await run("Input.insertText", { text: action.text });
+      const confirmed = await call(
+        monitor.objectId,
+        function () {
+          return this();
+        },
+        { returnByValue: true },
+      );
+      if (confirmed.value !== true) throw Error("INPUT_UNCONFIRMED");
+      return { op, dispatched: true, inputEvent: true, verified: false };
+    }
+    async function inspect(ref, eye, level) {
+      const object = { objectId: await main(ref) };
       if (level) {
         const { listeners } = await run("DOMDebugger.getEventListeners", {
           objectId: object.objectId,
@@ -2093,60 +2783,52 @@ async function nodeReport(run, executionContextId, structure) {
           : null
         : fixedBinding(out.value);
     }
-    if (structure.element) {
-      for (const level of report.levels) {
-        level.nativeEvents = "unknown";
+    if (!structure.element?.fast) {
+      await parallel(jobs, async ({ ref, eye, level, row }) => {
         try {
-          level.react = await inspect(
-            refs.get(String(index++)),
-            "element",
-            level,
-          );
-        } catch {
+          const result = await inspect(ref, eye, level);
+          if (eye === "element") level.react = result;
+          else if (eye) level.reactClick = result;
+          else row.react = result;
+        } catch (e) {
+          if (!structure.element) throw e;
           level.react = fixedElementReact(null, "inspectionFailed");
         }
-      }
+      });
+    }
+    if (structure.element) {
       report.scrollLevels = [];
       report.controlLevel = "unknown";
+      report.listenerLevel = "unknown";
       let inDocument = true;
       for (const [i, l] of report.levels.entries()) {
         if (l.scrollX || l.scrollY) report.scrollLevels.push(i);
         if (i && l.tag === "iframe") inDocument = false;
+        if (!inDocument) continue;
+        const hasClick =
+          (Array.isArray(l.nativeEvents) && l.nativeEvents.includes("click")) ||
+          (Array.isArray(l.react.handlers) &&
+            l.react.handlers.some(
+              (h) => h === "onClick" || h === "onClickCapture",
+            ));
+        if (hasClick && report.listenerLevel === "unknown")
+          report.listenerLevel = i;
         if (
-          inDocument &&
           report.controlLevel === "unknown" &&
           l.visible &&
           !l.disabled &&
           l.pointerEvents &&
-          (l.control ||
-            (Array.isArray(l.nativeEvents) &&
-              l.nativeEvents.includes("click")) ||
-            (Array.isArray(l.react.handlers) &&
-              l.react.handlers.includes("onClick")))
+          (l.control || hasClick)
         )
           report.controlLevel = i;
       }
-    } else
-      for (const row of report.rows) {
-        row.react = await inspect(refs.get(String(index++)), false);
-        for (const level of row.eye.levels) {
-          const ref = refs.get(String(index++));
-          level.reactClick = await inspect(ref, true, level);
-        }
-      }
-    const stable = await call(
-      list.objectId,
-      function () {
-        return this.slice(1).every((el) => el.isConnected);
-      },
-      { returnByValue: true },
-    );
-    if (stable.value !== true) throw Error("表格已变化");
-    return { value: report };
-  } catch {
-    if (structure.element)
-      throw Error("元素诊断失败，请确认来源、可见性和唯一定位");
-    throw Error("表格诊断失败，请确认来源和唯一可见的 table 或 tr");
+    }
+    await stable();
+    return report;
+  } catch (e) {
+    if (dispatched && e.message !== "INPUT_UNCONFIRMED")
+      throw issue("ACTION_UNCERTAIN");
+    throw issue(e, structure.element ? "元素" : "表格");
   } finally {
     await run("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
   }

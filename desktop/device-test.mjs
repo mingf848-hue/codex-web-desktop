@@ -1,7 +1,16 @@
+import {
+  testNetworkRoute,
+  networkTests,
+  candidateTests,
+} from "./candidate-check.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { resolve } from "node:path";
+import { join } from "node:path";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { unzipSync } from "fflate";
+import { downloadExtension } from "./downloads.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
@@ -12,6 +21,7 @@ import { actions, validate } from "./extension/actions.mjs";
 const site = () =>
   createServer((req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (testNetworkRoute(req, res)) return;
     if (req.url === "/fixture?plain") return res.end("sample");
     if (req.url.startsWith("/fixture?")) {
       res.setHeader("Content-Type", "application/json");
@@ -39,7 +49,38 @@ for (const s of [server, one, two]) {
   await once(s, "listening");
 }
 const url = (s) => "http://127.0.0.1:" + s.address().port;
-const ext = resolve("extension");
+async function packagedExtension() {
+  const folder = await mkdtemp(join(tmpdir(), "remote-candidate-"));
+  let bytes;
+  await downloadExtension(
+    {},
+    {
+      writeHead(code) {
+        assert.equal(code, 200);
+      },
+      end(data) {
+        bytes = data;
+      },
+    },
+    () => true,
+  );
+  const files = unzipSync(bytes);
+  for (const [name, content] of Object.entries(files)) {
+    assert.match(name, /^[A-Za-z0-9_.-]+$/);
+    await writeFile(join(folder, name), content);
+  }
+  const manifest = JSON.parse(Buffer.from(files["manifest.json"]));
+  assert.deepEqual(manifest.permissions, ["debugger", "tabs", "storage"]);
+  assert.equal(manifest.host_permissions, undefined);
+  console.log(
+    "Loaded isolated download ZIP",
+    manifest.version,
+    Object.keys(files).length,
+  );
+  return folder;
+}
+const ext = await packagedExtension();
+
 const ctx = await chromium.launchPersistentContext("", {
   executablePath: process.env.CHROMIUM_PATH,
   headless: false,
@@ -63,7 +104,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.15",
+    "1.0.19",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -78,6 +119,8 @@ try {
   }
   await connect();
   await panel.getByText(/控制中/).waitFor();
+  assert.equal(await panel.locator("#version").textContent(), "v1.0.19");
+  assert.equal(await panel.locator("#connection").textContent(), "已连接");
   const panelURL = panel.url();
   assert.equal(
     await panel.evaluate(() => chrome.action.getBadgeText({})),
@@ -107,6 +150,9 @@ try {
   assert.equal(tabs.length, 2);
   const tab = tabs.find((t) => t.origin === url(one)).tab;
   await cmd({ action: "switch", tab });
+  await candidateTests({ cmd, tab, a, origin: url(one), other: url(two) });
+  await networkTests({ cmd, tab, a, origin: url(one) });
+  await a.goto(url(one));
   const searchPage = `<input aria-label="搜索" onkeydown="if(event.key==='Enter')setTimeout(()=>document.querySelector('button').hidden=false,75)">
   <button hidden onclick="document.querySelector('output').textContent=document.querySelector('input').value;this.textContent='已显示'">新闻</button><output></output>`;
   const steps = [
@@ -346,13 +392,22 @@ try {
     await a.goto(url(two));
     await a.goto(url(one));
   });
-  if (process.env.TEST_PROBE_TIMEOUT)
-    await invalidates(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 16000));
-      await a.evaluate(() => history.pushState({}, "", "/late"));
-      await cmd({ action: "snapshot", tab, light: true });
-      await new Promise((resolve) => setTimeout(resolve, 15000));
+  if (process.env.TEST_PROBE_TIMEOUT) {
+    const long = await diag({ ...start, durationMs: 46000 });
+    await new Promise((r) => setTimeout(r, 40500));
+    await a.evaluate(async () => {
+      history.pushState({}, "", "/late");
+      await fetch("/fixture?late");
     });
+    const readLate = await diag({ op: "read", id: long.id });
+    assert.equal(readLate.count, 1);
+    assert.equal(readLate.expired, false);
+    await new Promise((r) => setTimeout(r, 6200));
+    const done = await diag({ op: "stop", id: long.id });
+    assert.equal(done.expired, true);
+    assert.equal(done.completed, 1);
+    console.log("40 second idle, SPA, expiration and collection passed");
+  }
   console.log("Schema diagnosis passed");
   const inspectTree = (structure) =>
     cmd({ action: "snapshot", tab, structure });
@@ -588,7 +643,9 @@ try {
       }
     });
     const generic = await element("button > span");
-    assert.equal(generic.levels[0].react.currentRecord, "object");
+    assert.equal(generic.levels[0].react.currentRecord, "unknown");
+    assert.equal(generic.levels[0].react.componentRootStatus, "boundary");
+    assert.equal(generic.levels[3].react.currentRecord, "object");
     assert(generic.levels[1].react.handlers.includes("onClick"));
     assert.equal(generic.ownership.row, 3);
     assert.equal(generic.ownership.table, 5);
@@ -705,7 +762,12 @@ try {
       assert.equal(meta.fiberKey, fiberKey);
       assert.equal(meta.handlerStatus, "ok");
       assert(meta.handlers.includes(event));
-      assert.equal(meta.currentRecord, "object");
+      assert.equal(meta.currentRecord, "unknown");
+      assert.equal(meta.componentRootStatus, "boundary");
+      assert.equal(
+        result.levels[result.ownership.row].react.currentRecord,
+        "object",
+      );
       assert(!/privateMarker|__react/.test(JSON.stringify(result)));
     }
     assert.equal(await a.evaluate(() => window.touches), 0);
@@ -780,8 +842,10 @@ try {
       const leftParent = { tag: 5, return: root },
         rightParent = { tag: 5, return: rootAlt };
       pair(leftParent, rightParent);
-      root.child = leftParent;
-      rootAlt.child = rightParent;
+      if (root.child) root.child.sibling = leftParent;
+      else root.child = leftParent;
+      if (rootAlt.child) rootAlt.child.sibling = rightParent;
+      else rootAlt.child = rightParent;
       const left = {
         tag: 0,
         return: leftParent,
@@ -798,6 +862,8 @@ try {
       const x = { tag: 5, return: left, stateNode: el, memoizedProps: p };
       const y = { tag: 5, return: right, stateNode: el, memoizedProps: q };
       pair(x, y);
+      left.child = x;
+      right.child = y;
       el.__reactInternalInstance$test = x;
       el.__reactEventHandlers$test = q;
     }
@@ -883,6 +949,61 @@ try {
   console.log(
     "Detached root, shared parent, independent row/cell candidates and accessor guard passed",
   );
+  await a.goto(url(one));
+  await a.setContent(
+    "<table><tbody><tr><td><button>test</button></td></tr></tbody></table>",
+  );
+  await a.evaluate(() => {
+    const el = document.querySelector("td");
+    const props = {};
+    const root = { tag: 3, stateNode: {} };
+    root.stateNode.current = root;
+    const row = { tag: 0, memoizedProps: { record: { id: 1 } }, return: root };
+    const parent = { tag: 5, return: row };
+    const fiber = {
+      tag: 5,
+      memoizedProps: props,
+      stateNode: el,
+      return: parent,
+    };
+    root.child = row;
+    row.child = parent;
+    parent.child = fiber;
+    el.__reactFiber$one = fiber;
+    el.__reactProps$one = props;
+  });
+  const boundary = async () => (await element("td")).levels[0].react;
+  for (const tag of [5, 4, 27]) {
+    await a.evaluate(
+      (tag) => (document.querySelector("td").__reactFiber$one.return.tag = tag),
+      tag,
+    );
+    const data = await boundary();
+    assert.equal(data.hostRootStatus, "resolved");
+    assert.equal(data.componentRootStatus, "boundary");
+    assert.equal(data.currentRecord, "unknown");
+    assert.equal(data.candidates.attached.stop, "boundary");
+  }
+  await a.evaluate(() => {
+    const el = document.querySelector("td");
+    el.__reactFiber$one.return.child = null;
+  });
+  assert.equal((await boundary()).hostRootStatus, "childMissing");
+  await a.evaluate(() => {
+    const el = document.querySelector("td");
+    el.__reactEventHandlers$one = el.__reactProps$one;
+    delete el.__reactProps$one;
+  });
+  assert.equal((await boundary()).hostRootStatus, "rendererMismatch");
+  await a.evaluate(() => {
+    const el = document.querySelector("td");
+    el.__reactProps$ = el.__reactEventHandlers$one;
+    el.__reactFiber$ = el.__reactFiber$one;
+    delete el.__reactEventHandlers$one;
+    delete el.__reactFiber$one;
+  });
+  assert.equal((await boundary()).hostRootStatus, "rendererMismatch");
+  console.log("Renderer pair, mounted child and host/portal isolation passed");
   console.log("Read-only table diagnostics passed");
   await a.setContent(
     '<main><button>Try</button><input value="secret"><div hidden id="hidden"></div></main>',
@@ -1075,7 +1196,7 @@ try {
   assert(!(await attached()));
   await cmd({ action: "close", tab: opened.tab });
   assert.equal((await cmd({ action: "tabs" })).length, 2);
-  for (const action of actions)
+  for (const action of actions.filter((a) => a !== "locate"))
     assert.equal(
       validate({
         action,
@@ -1131,6 +1252,7 @@ try {
   );
 } finally {
   await ctx.close();
+  await rm(ext, { recursive: true, force: true });
   hub.reset();
   for (const s of [server, one, two]) s.close();
 }

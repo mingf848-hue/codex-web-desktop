@@ -45,6 +45,7 @@ const extensionFiles = [
   "manifest.json",
   "worker.js",
   "actions.mjs",
+  "schema.mjs",
   "control.html",
   "control.js",
   "icon16.png",
