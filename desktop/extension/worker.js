@@ -452,6 +452,31 @@ async function execute(c, session, expectedOrigin) {
           frameId: page.id,
           worldName: "codex-web-inspect",
         });
+    if (a === "snapshot" && c.structure) {
+      if (!current.active) throw Error("请选择活动标签页");
+      const { result, exceptionDetails } = await run("Runtime.evaluate", {
+        expression:
+          "(" +
+          structureTree.toString() +
+          ")(" +
+          JSON.stringify(c.structure) +
+          ")",
+        contextId: executionContextId,
+        returnByValue: true,
+      });
+      if (exceptionDetails || !result.value) throw Error("结构查询失败");
+      const now = await chrome.tabs.get(t.id);
+      const tree = await run("Page.getFrameTree");
+      if (
+        !now.active ||
+        now.pendingUrl ||
+        now.url !== t.url ||
+        tree.frameTree.frame.loaderId !== page.loaderId
+      )
+        throw Error("页面已变化");
+      if (result.value.error) throw Error(result.value.error);
+      return { structure: result.value };
+    }
     const {
       result: { value: info },
     } = await run("Runtime.evaluate", {
@@ -649,4 +674,109 @@ async function execute(c, session, expectedOrigin) {
       else idle = setTimeout(release, 30000);
     }
   }
+}
+
+function structureTree({ selector = "body", x, y, depth = 2 }) {
+  let root;
+  if (x !== undefined) root = document.elementFromPoint(x, y);
+  else {
+    let matches;
+    try {
+      matches = document.querySelectorAll(selector);
+    } catch {
+      return { error: "选择器无效" };
+    }
+    if (matches.length > 1) return { error: "选择器匹配多个节点" };
+    root = matches[0];
+  }
+  let remaining = 80,
+    scanned = 0,
+    truncated = false;
+  const paths = new WeakMap();
+  function path(el) {
+    if (paths.has(el)) return paths.get(el);
+    const parts = [];
+    for (let n = el; n; n = n.parentElement) {
+      if (parts.length >= 48) return {};
+      let i = 1;
+      for (let p = n.previousElementSibling; p; p = p.previousElementSibling)
+        if (++i > 5000) return {};
+      parts.unshift(i);
+    }
+    const css =
+      "html" +
+      parts
+        .slice(1)
+        .map((i) => ">:nth-child(" + i + ")")
+        .join("");
+    const value = {
+      selector: css.length <= 1024 ? css : undefined,
+      xpath: parts.map((i) => "/*[" + i + "]").join(""),
+    };
+    paths.set(el, value);
+    return value;
+  }
+  function describe(el) {
+    const r = el.getBoundingClientRect(),
+      style = getComputedStyle(el);
+    if (
+      !r.width ||
+      !r.height ||
+      style.visibility !== "visible" ||
+      !el.checkVisibility({ checkOpacity: true })
+    )
+      return null;
+    const {
+      display,
+      position,
+      overflow,
+      flexDirection,
+      alignItems,
+      justifyContent,
+    } = style;
+    return {
+      tag: el.localName.slice(0, 64),
+      id: el.id.slice(0, 80),
+      className: (el.getAttribute("class") || "").slice(0, 160),
+      role: el.getAttribute("role")?.slice(0, 40),
+      ...path(el),
+      rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+      style: {
+        display,
+        position,
+        overflow,
+        flexDirection,
+        alignItems,
+        justifyContent,
+      },
+    };
+  }
+  function visit(el, level) {
+    const node = describe(el);
+    if (!node) return null;
+    remaining--;
+    if (!level) {
+      node.expandable = !!el.firstElementChild;
+      return node;
+    }
+    node.children = [];
+    for (const child of el.children) {
+      if (!remaining || ++scanned > 500) {
+        truncated = true;
+        break;
+      }
+      const item = visit(child, level - 1);
+      if (item) node.children.push(item);
+    }
+    return node;
+  }
+  const tree = root && visit(root, depth);
+  if (!tree) return { error: "未找到可见元素" };
+  const ancestors = [];
+  let parent = root.parentElement;
+  for (let i = 0; parent && i < 12; i++, parent = parent.parentElement) {
+    const item = describe(parent);
+    if (item) ancestors.unshift(item);
+  }
+  return { tree, ancestors, truncated: truncated || !!parent };
 }

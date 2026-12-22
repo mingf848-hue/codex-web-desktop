@@ -24,6 +24,37 @@ export function validate(c) {
     !(Number.isSafeInteger(c.tab) && c.tab > 0)
   )
     throw Error("请选择标签页");
+  if (c.structure !== undefined) {
+    const s = c.structure;
+    if (
+      c.action !== "snapshot" ||
+      !s ||
+      typeof s !== "object" ||
+      Array.isArray(s) ||
+      Object.keys(s).some(
+        (k) => !["x", "y", "selector", "depth"].includes(k),
+      ) ||
+      (s.depth !== undefined &&
+        (!Number.isInteger(s.depth) || s.depth < 0 || s.depth > 5))
+    )
+      throw Error("结构参数无效");
+    if (s.x !== undefined || s.y !== undefined) {
+      if (
+        s.selector !== undefined ||
+        ![s.x, s.y].every((n) => Number.isInteger(n) && n >= 0 && n < 32768)
+      )
+        throw Error("结构坐标无效");
+    } else if (
+      s.selector !== undefined &&
+      (typeof s.selector !== "string" ||
+        !s.selector.trim() ||
+        s.selector.length > 1024 ||
+        !/^[a-zA-Z0-9_#. >*-]+$/.test(
+          s.selector.replace(/:nth-child\(\d+\)/g, "*"),
+        ))
+    )
+      throw Error("结构选择器无效");
+  }
   if (["open", "navigate"].includes(c.action)) {
     if (typeof c.url !== "string") throw Error("地址无效");
     const u = new URL(c.url);

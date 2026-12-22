@@ -56,7 +56,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.6",
+    "1.0.7",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -172,6 +172,28 @@ try {
   await a.waitForURL(url(two) + "/");
   assert.equal(await a.textContent("button"), "Try");
   console.log("Same-origin navigation and cross-origin stop passed");
+  await a.goto(url(one));
+  const inspectTree = (structure) =>
+    cmd({ action: "snapshot", tab, structure });
+  await a.setContent(
+    '<main><button>Try</button><input value="secret"><div hidden id="hidden"></div></main>',
+  );
+  const { structure } = await inspectTree({ selector: "main" });
+  assert.equal(structure.tree.children.length, 2);
+  assert(!JSON.stringify(structure).includes("secret"));
+  const domButton = structure.tree.children[0];
+  assert.equal(
+    (await inspectTree({ selector: domButton.selector })).structure.tree.tag,
+    "button",
+  );
+  assert.equal(
+    (await inspectTree({ x: 10, y: 10 })).structure.ancestors.at(-1).tag,
+    "main",
+  );
+  await assert.rejects(inspectTree({ selector: "aside" }), /未找到/);
+  assert.throws(() =>
+    validate({ action: "snapshot", tab, structure: { depth: 6 } }),
+  );
   await a.goto(url(one));
   const snap = () => cmd({ action: "snapshot", tab });
   let shot = await snap();

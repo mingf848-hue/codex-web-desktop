@@ -162,6 +162,7 @@ export function deviceHub(server) {
                 '优先把已知的同站非敏感动作合成一条命令，如 {"action":"flow","url":"https://www.google.com/","steps":[{"action":"input","label":"搜索","text":"关键词","enter":true},{"action":"click","label":"新闻"}]}。已有标签页用 tab 和 origin 代替 url。最多 6 步，按可见控件全名唯一匹配，支持 click、input 和 wait。最后一步 wait 返回控件。遇到不确定结果请先检查，不要整组重试。敏感操作须单独确认。',
               ]
             : []),
+          '查看活动页容器使用 {"action":"snapshot","tab":123,"structure":{"selector":"body","depth":2}}，可用 x 和 y 代替 selector。',
           "优先用 snapshot 加 light:true 获取控件，只有需要视觉判断时才取完整截图。",
           '命令 {"action":"snapshot","tab":123} 返回可见控件及图片路径，用 view_image 查看。每次交互使用最新截图的 frame 和 CSS 像素坐标。',
           '示例 {"action":"click","tab":123,"frame":"...","x":100,"y":120}。move 同上，drag 再加 toX,toY，scroll 再加 dy。type 用 text，key 用 key (Enter/Tab 等)，两者需 tab 和 frame。单步操作后按需刷新控件。switch/back/forward/reload/close 需要 tab，navigate 需要 tab 和 url，open 只需 url。</browser_device>',
