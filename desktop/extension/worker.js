@@ -469,23 +469,35 @@ async function execute(c, session, expectedOrigin) {
       if (!current.active) throw Error("请选择活动标签页");
       if (c.table && new URL(current.url).origin !== c.origin)
         throw Error("表格来源不符");
-      const { result, exceptionDetails } = c.table
-        ? {
-            result: await tableReport(run, executionContextId, {
-              selector: c.structure.selector,
-              table: true,
-            }),
-          }
-        : await run("Runtime.evaluate", {
-            expression:
-              "(" +
-              structureTree.toString() +
-              ")(" +
-              JSON.stringify(c.structure) +
-              ")",
-            contextId: executionContextId,
-            returnByValue: true,
-          });
+      if (c.element && new URL(current.url).origin !== c.element.origin)
+        throw Error("元素来源不符");
+      const { result, exceptionDetails } =
+        c.table || c.element
+          ? {
+              result: await nodeReport(
+                run,
+                executionContextId,
+                c.element
+                  ? {
+                      ...c.structure,
+                      element: { ownership: c.element.ownership === true },
+                    }
+                  : {
+                      selector: c.structure.selector,
+                      table: true,
+                    },
+              ),
+            }
+          : await run("Runtime.evaluate", {
+              expression:
+                "(" +
+                structureTree.toString() +
+                ")(" +
+                JSON.stringify(c.structure) +
+                ")",
+              contextId: executionContextId,
+              returnByValue: true,
+            });
       if (exceptionDetails || !result.value) throw Error("结构查询失败");
       const now = await chrome.tabs.get(t.id);
       const tree = await run("Page.getFrameTree");
@@ -698,7 +710,14 @@ async function execute(c, session, expectedOrigin) {
   }
 }
 
-function structureTree({ selector = "body", x, y, depth = 2, table = false }) {
+function structureTree({
+  selector = "body",
+  x,
+  y,
+  depth = 2,
+  table = false,
+  element,
+}) {
   const contexts = new Map([[document, { x: 0, y: 0, sx: 1, sy: 1 }]]);
   function enter(el) {
     const frame = el.localName === "iframe";
@@ -794,6 +813,147 @@ function structureTree({ selector = "body", x, y, depth = 2, table = false }) {
     };
     paths.set(el, value);
     return value;
+  }
+  if (element) {
+    const unknown = "unknown";
+    if (!root || !root.isConnected) return null;
+    const tags =
+      "html body main section article aside header footer nav div span p label fieldset legend form input textarea select option optgroup datalist button a area img svg path use g i b strong small h1 h2 h3 h4 h5 h6 video audio canvas iframe dialog details summary ul ol li dl dd dt menu table caption thead tbody tfoot tr th td slot progress meter output".split(
+        " ",
+      );
+    const roles =
+      "alert alertdialog application article banner button cell checkbox columnheader combobox dialog document feed form grid gridcell group heading img link list listbox listitem main menu menubar menuitem menuitemcheckbox menuitemradio navigation none option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel textbox toolbar tooltip tree treegrid treeitem".split(
+        " ",
+      );
+    const controls =
+      "button checkbox combobox gridcell link listbox menuitem menuitemcheckbox menuitemradio option radio searchbox slider spinbutton switch tab textbox treeitem".split(
+        " ",
+      );
+    const chain = [],
+      levels = [];
+    let node = root;
+    while (node && chain.length < 24) {
+      chain.push(node);
+      const slot = node.assignedSlot;
+      if (slot && !contexts.has(slot.getRootNode()))
+        enter(slot.getRootNode().host);
+      node = slot || parentOf(node);
+    }
+    const truncated = !!node;
+    function bounds(n) {
+      const c = contexts.get(n.getRootNode()),
+        r = n.getBoundingClientRect();
+      return {
+        x: c.x + r.x * c.sx,
+        y: c.y + r.y * c.sy,
+        width: r.width * c.sx,
+        height: r.height * c.sy,
+      };
+    }
+    const box = bounds(root);
+    const px = x ?? box.x + box.width / 2,
+      py = y ?? box.y + box.height / 2;
+    const visible = (n) =>
+      n.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+      n.getClientRects().length > 0;
+    if (!visible(root) || !box.width || !box.height) return null;
+    function hitTest() {
+      if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight)
+        return "outside";
+      let scope = root.getRootNode(),
+        expected = root;
+      while (scope) {
+        const c = contexts.get(scope);
+        if (!c || !c.sx || !c.sy) return unknown;
+        const hit = scope.elementFromPoint(
+          (px - c.x) / c.sx,
+          (py - c.y) / c.sy,
+        );
+        if (!hit) return unknown;
+        if (
+          hit !== expected &&
+          !expected.contains(hit) &&
+          hit.assignedSlot !== expected
+        )
+          return getComputedStyle(expected).pointerEvents === "none"
+            ? "ignored"
+            : "blocked";
+        expected = c.host;
+        scope = expected?.getRootNode();
+      }
+      return "hit";
+    }
+    let row = -1,
+      tableIndex = -1;
+    for (const [level, n] of chain.entries()) {
+      const style = getComputedStyle(n);
+      const tag = tags.includes(n.localName) ? n.localName : "other";
+      const raw = (n.getAttribute("role") || "")
+        .trim()
+        .toLowerCase()
+        .split(/\s+/);
+      const role = raw.find((r) => roles.includes(r)) || unknown;
+      const native =
+        n.matches(
+          "button,input,select,textarea,option,a[href],area[href],summary,label",
+        ) || n.isContentEditable;
+      const disabled =
+        n.matches(":disabled") ||
+        n.closest('[inert],[aria-disabled="true" i]') !== null;
+      const scrollable = (axis) =>
+        n === n.ownerDocument.scrollingElement
+          ? !["clip", "hidden"].includes(style[axis])
+          : ["auto", "scroll", "overlay"].includes(style[axis]);
+      const item = {
+        tag,
+        role,
+        visible: visible(n),
+        disabled,
+        pointerEvents: style.pointerEvents !== "none",
+        control: native || controls.includes(role) || n.tabIndex >= 0,
+        scrollX: scrollable("overflowX") && n.scrollWidth > n.clientWidth,
+        scrollY: scrollable("overflowY") && n.scrollHeight > n.clientHeight,
+      };
+      const positional = path(n);
+      item.selector = positional.selector || unknown;
+      item.xpath = positional.xpath || unknown;
+      if (tag === "iframe")
+        item.boundary = n.contentDocument ? "iframe" : "inaccessible";
+      else if (n.shadowRoot) item.boundary = "shadow";
+      levels.push(item);
+      if (
+        element.ownership &&
+        row === -1 &&
+        tableIndex === -1 &&
+        (tag === "tr" || role === "row" || n.hasAttribute("data-row-key"))
+      )
+        row = level;
+      if (
+        element.ownership &&
+        tableIndex === -1 &&
+        (tag === "table" || ["grid", "table", "treegrid"].includes(role))
+      )
+        tableIndex = level;
+    }
+    const info = { levels, truncated, rect: box, hit: hitTest() };
+    if (element.ownership) {
+      const key = row < 0 ? null : chain[row].getAttribute("data-row-key");
+      info.ownership = {
+        row: row < 0 ? unknown : row,
+        table: tableIndex < 0 ? unknown : tableIndex,
+        keyKind:
+          row < 0
+            ? unknown
+            : key === null
+              ? "missing"
+              : /^\d+$/.test(key)
+                ? key.length >= 16
+                  ? "longDigits"
+                  : "shortDigits"
+                : "other",
+      };
+    }
+    return [info, ...chain];
   }
   function describe(el) {
     const c = contexts.get(el.getRootNode());
@@ -1297,7 +1457,7 @@ function tableLayout() {
 
 // Only own data descriptors. Never invoke a getter, React component or handler.
 // Executed with V8 side-effect checks in the selected node's page context.
-function bindingSummary(eye) {
+function bindingSummary(eye, handlerNames) {
   const read = (obj, k) => {
     if (obj === null || typeof obj !== "object") return undefined;
     const d = Object.getOwnPropertyDescriptor(obj, k);
@@ -1309,9 +1469,9 @@ function bindingSummary(eye) {
     return k ? read(this, k) : undefined;
   };
   const host = prop("__reactProps$");
-  if (eye) return typeof read(host, "onClick") === "function";
+  if (eye === true) return typeof read(host, "onClick") === "function";
   const fiber = prop("__reactFiber$");
-  const key = this.getAttribute("data-row-key");
+  const key = eye === "element" ? null : this.getAttribute("data-row-key");
   const type = (v) =>
     v === undefined
       ? "missing"
@@ -1401,6 +1561,42 @@ function bindingSummary(eye) {
     }
     return null;
   }
+  if (eye === "element") {
+    const describe = (props) => {
+      if (!props) return "unknown";
+      const d = Object.getOwnPropertyDescriptor(props, "record");
+      if (!d) return "missing";
+      if (!Object.hasOwn(d, "value")) return "unknown";
+      return d.value === undefined ? "undefined" : type(d.value);
+    };
+    const summary = {
+      hostRecord: describe(host),
+      currentRecord: "unknown",
+      alternateRecord: "unknown",
+      componentLevel: null,
+      handlers: host
+        ? handlerNames.filter((k) => typeof read(host, k) === "function")
+        : null,
+    };
+    if (!fiber) return summary;
+    for (let n = 1, f = up(fiber); f && n <= 20; f = up(f), n++) {
+      if (read(f, "tag") === 3) {
+        summary.currentRecord = "missing";
+        break;
+      }
+      if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
+      const mounted = current(f);
+      if (!mounted) return summary;
+      const left = describe(props(mounted)),
+        right = alt(mounted) ? describe(props(alt(mounted))) : "missing";
+      if (left === "missing" && right === "missing") continue;
+      summary.currentRecord = left;
+      summary.alternateRecord = alt(mounted) ? right : "unknown";
+      summary.componentLevel = n;
+      return summary;
+    }
+    return summary;
+  }
   for (let level = 1, f = up(fiber); f && level <= 20; level++, f = up(f)) {
     if (![0, 1, 11, 14, 15].includes(read(f, "tag"))) continue;
     if (!present(record(props(f))) && !present(record(props(alt(f))))) continue;
@@ -1486,8 +1682,81 @@ function fixedBinding(value) {
   };
 }
 
-async function tableReport(run, executionContextId, structure) {
-  const objectGroup = "table-" + crypto.randomUUID();
+const commonEvents = [
+  "click",
+  "dblclick",
+  "contextmenu",
+  "pointerdown",
+  "pointerup",
+  "pointermove",
+  "pointerover",
+  "pointerout",
+  "pointerenter",
+  "pointerleave",
+  "mousedown",
+  "mouseup",
+  "mousemove",
+  "mouseover",
+  "mouseout",
+  "mouseenter",
+  "mouseleave",
+  "touchstart",
+  "touchend",
+  "touchmove",
+  "keydown",
+  "keyup",
+  "focus",
+  "blur",
+  "focusin",
+  "focusout",
+  "input",
+  "beforeinput",
+  "change",
+  "submit",
+  "reset",
+  "scroll",
+  "wheel",
+  "dragstart",
+  "dragover",
+  "drop",
+  "dragend",
+  "toggle",
+];
+const handlerNames =
+  "Click DoubleClick ContextMenu PointerDown PointerUp PointerMove PointerOver PointerOut PointerEnter PointerLeave MouseDown MouseUp MouseMove MouseOver MouseOut MouseEnter MouseLeave TouchStart TouchEnd TouchMove KeyDown KeyUp Focus Blur Input BeforeInput Change Submit Reset Scroll Wheel DragStart DragOver Drop DragEnd Toggle"
+    .split(" ")
+    .flatMap((n) => ["on" + n, "on" + n + "Capture"]);
+function fixedElementReact(value) {
+  const kind = (v) =>
+    [
+      "missing",
+      "undefined",
+      "null",
+      "array",
+      "string",
+      "number",
+      "bigint",
+      "boolean",
+      "object",
+      "function",
+      "symbol",
+    ].includes(v)
+      ? v
+      : "unknown";
+  const level = value?.componentLevel;
+  return {
+    handlers: Array.isArray(value?.handlers)
+      ? handlerNames.filter((k) => value.handlers.includes(k))
+      : "unknown",
+    hostRecord: kind(value?.hostRecord),
+    currentRecord: kind(value?.currentRecord),
+    alternateRecord: kind(value?.alternateRecord),
+    componentLevel:
+      Number.isInteger(level) && level >= 1 && level <= 20 ? level : "unknown",
+  };
+}
+async function nodeReport(run, executionContextId, structure) {
+  const objectGroup = "inspect-" + crypto.randomUUID();
   async function call(objectId, fn, params = {}) {
     return (
       await run("Runtime.callFunctionOn", {
@@ -1505,10 +1774,13 @@ async function tableReport(run, executionContextId, structure) {
       contextId: executionContextId,
       objectGroup,
     });
-    if (root.exceptionDetails || root.result.subtype !== "node")
-      throw Error("请选择唯一可见的表格或行");
-    const list = await call(root.result.objectId, tableLayout);
-    if (list.subtype !== "array") throw Error("表格不可见");
+    if (root.exceptionDetails) throw Error("结构检查失败");
+    const list = structure.element
+      ? root.result
+      : root.result.subtype === "node"
+        ? await call(root.result.objectId, tableLayout)
+        : null;
+    if (list?.subtype !== "array") throw Error("未找到可见元素");
     const { result } = await run("Runtime.getProperties", {
       objectId: list.objectId,
       ownProperties: true,
@@ -1538,26 +1810,68 @@ async function tableReport(run, executionContextId, structure) {
           objectId: object.objectId,
           depth: 1,
         });
-        level.nativeClick = listeners.some((l) => l.type === "click");
+        if (eye === "element")
+          level.nativeEvents = commonEvents.filter((name) =>
+            listeners.some((l) => l.type === name),
+          );
+        else level.nativeClick = listeners.some((l) => l.type === "click");
       }
       const out = await call(object.objectId, bindingSummary, {
-        arguments: [{ value: eye }],
+        arguments: [
+          { value: eye },
+          { value: eye === "element" ? handlerNames : [] },
+        ],
         returnByValue: true,
         throwOnSideEffect: true,
       });
+      if (eye === "element") return fixedElementReact(out.value);
       return eye
         ? typeof out.value === "boolean"
           ? out.value
           : null
         : fixedBinding(out.value);
     }
-    for (const row of report.rows) {
-      row.react = await inspect(refs.get(String(index++)), false);
-      for (const level of row.eye.levels) {
-        const ref = refs.get(String(index++));
-        level.reactClick = await inspect(ref, true, level);
+    if (structure.element) {
+      for (const level of report.levels) {
+        level.nativeEvents = "unknown";
+        try {
+          level.react = await inspect(
+            refs.get(String(index++)),
+            "element",
+            level,
+          );
+        } catch {
+          level.react = fixedElementReact(null);
+        }
       }
-    }
+      report.scrollLevels = [];
+      report.controlLevel = "unknown";
+      let inDocument = true;
+      for (const [i, l] of report.levels.entries()) {
+        if (l.scrollX || l.scrollY) report.scrollLevels.push(i);
+        if (i && l.tag === "iframe") inDocument = false;
+        if (
+          inDocument &&
+          report.controlLevel === "unknown" &&
+          l.visible &&
+          !l.disabled &&
+          l.pointerEvents &&
+          (l.control ||
+            (Array.isArray(l.nativeEvents) &&
+              l.nativeEvents.includes("click")) ||
+            (Array.isArray(l.react.handlers) &&
+              l.react.handlers.includes("onClick")))
+        )
+          report.controlLevel = i;
+      }
+    } else
+      for (const row of report.rows) {
+        row.react = await inspect(refs.get(String(index++)), false);
+        for (const level of row.eye.levels) {
+          const ref = refs.get(String(index++));
+          level.reactClick = await inspect(ref, true, level);
+        }
+      }
     const stable = await call(
       list.objectId,
       function () {
@@ -1568,6 +1882,8 @@ async function tableReport(run, executionContextId, structure) {
     if (stable.value !== true) throw Error("表格已变化");
     return { value: report };
   } catch {
+    if (structure.element)
+      throw Error("元素诊断失败，请确认来源、可见性和唯一定位");
     throw Error("表格诊断失败，请确认来源和唯一可见的 table 或 tr");
   } finally {
     await run("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});

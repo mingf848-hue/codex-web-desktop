@@ -12,6 +12,8 @@ socket.setEncoding("utf8");
 for await (const part of socket) data += part;
 const { error, result } = JSON.parse(data);
 if (error) throw Error(error);
+if (cmd.element && !Array.isArray(result?.structure?.levels))
+  throw Error("设备未返回元素诊断，请检查扩展版本");
 if (cmd.table && !Array.isArray(result?.structure?.rows))
   throw Error("设备未返回表格诊断，请检查扩展版本");
 if (result?.image) {

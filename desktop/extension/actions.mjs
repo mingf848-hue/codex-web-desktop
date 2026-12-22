@@ -86,6 +86,25 @@ export function validate(c) {
     )
       throw Error("表格诊断须指定来源和唯一选择器");
   }
+  if (c.element !== undefined) {
+    const mode = c.element;
+    if (
+      c.action !== "snapshot" ||
+      !mode ||
+      typeof mode.origin !== "string" ||
+      !/^https?:/.test(mode.origin) ||
+      new URL(mode.origin).origin !== mode.origin ||
+      (mode.ownership !== undefined && typeof mode.ownership !== "boolean") ||
+      Object.keys(mode).some((k) => !["origin", "ownership"].includes(k)) ||
+      Object.keys(c).some(
+        (k) => !["action", "tab", "element", "structure"].includes(k),
+      ) ||
+      !c.structure ||
+      c.structure.depth !== undefined ||
+      (c.structure.selector === undefined && c.structure.x === undefined)
+    )
+      throw Error("元素诊断须指定来源和唯一选择器或坐标");
+  }
   if (c.structure !== undefined) {
     const s = c.structure;
     if (

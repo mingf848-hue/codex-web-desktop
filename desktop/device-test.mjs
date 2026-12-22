@@ -63,7 +63,7 @@ try {
   await panel.goto(sw.url().split("/worker.js")[0] + "/control.html");
   assert.equal(
     await panel.evaluate(() => chrome.runtime.getManifest().version),
-    "1.0.12",
+    "1.0.13",
   );
   assert.equal(await panel.title(), "Codex Web 远程操控");
   assert.equal(
@@ -356,6 +356,85 @@ try {
   console.log("Schema diagnosis passed");
   const inspectTree = (structure) =>
     cmd({ action: "snapshot", tab, structure });
+  const element = (target, ownership = true, origin = url(one)) =>
+    cmd({
+      action: "snapshot",
+      tab,
+      element: { origin, ownership },
+      structure: typeof target === "string" ? { selector: target } : target,
+    }).then((r) => r.structure);
+  await a.setContent(`<div role="dialog"><div role="grid" style="overflow:auto;width:300px;height:130px"><div role="row" data-row-key="123456789012345678"><div role="gridcell"><button id="canary"><span class="privateMarker">secretMarker</span></button><input value="privateValue" disabled></div></div><div style="height:500px"></div></div>
+  <ul role="menu"><li role="menuitem"><a href="/privateMarker">link</a></li></ul><select><option>item</option></select>
+  <div hidden>hidden</div></div>`);
+  await a.evaluate(() => {
+    window.calls = 0;
+    const b = document.querySelector("button");
+    b.addEventListener("click", () => window.calls++);
+    b.addEventListener("pointerdown", () => window.calls++);
+    b.parentElement.addEventListener("keydown", () => window.calls++);
+    document
+      .querySelector("input")
+      .addEventListener("input", () => window.calls++);
+  });
+  const item = await element("span");
+  assert.equal(item.levels[0].tag, "span");
+  assert.equal(item.levels[1].control, true);
+  assert.equal(item.controlLevel, 1);
+  assert(item.scrollLevels.includes(4));
+  assert(item.levels[1].nativeEvents.includes("click"));
+  assert(item.levels[1].nativeEvents.includes("pointerdown"));
+  assert(item.levels[2].nativeEvents.includes("keydown"));
+  assert.equal(item.levels[4].scrollY, true);
+  assert.equal(item.levels[5].role, "dialog");
+  assert.deepEqual(item.ownership, { row: 3, table: 4, keyKind: "longDigits" });
+  assert.equal(item.hit, "hit");
+  assert(item.levels[0].xpath.startsWith("/*["));
+  assert.equal(
+    (await element(item.levels[0].selector)).levels[0].xpath,
+    item.levels[0].xpath,
+  );
+  const point16 = {
+    x: Math.round(item.rect.x + 3),
+    y: Math.round(item.rect.y + 3),
+  };
+  assert.equal((await element(point16)).levels[0].tag, "span");
+  const input16 = await element("input", false);
+  assert.equal(input16.levels[0].disabled, true);
+  assert(input16.levels[0].nativeEvents.includes("input"));
+  assert(!input16.ownership);
+  const link16 = await element("a");
+  assert.equal(link16.levels[1].role, "menuitem");
+  assert((await element("select")).levels[0].control);
+  assert(
+    !/canary|privateMarker|privateValue|secretMarker|123456789012345678/.test(
+      JSON.stringify([item, input16, link16]),
+    ),
+  );
+  await assert.rejects(element("div"), /元素/);
+  await assert.rejects(element("a", true, url(two)), /来源/);
+  await assert.rejects(element("div > div:nth-child(4)"), /元素/);
+  for (const extra of [
+    { script: "invalid" },
+    { field: "value" },
+    { ownership: 1 },
+  ]) {
+    assert.throws(() =>
+      validate({
+        action: "snapshot",
+        tab,
+        element: { origin: url(one), ...extra },
+        structure: { selector: "button" },
+      }),
+    );
+  }
+  await a.evaluate(() => {
+    const block = document.createElement("div");
+    block.style = "position:fixed;inset:0;z-index:99;background:black";
+    document.body.append(block);
+  });
+  assert.equal((await element("button")).hit, "blocked");
+  assert.equal(await a.evaluate(() => window.calls), 0);
+  console.log("Generic diagnostics passed");
   const checkTable = (selector, origin = url(one)) =>
     cmd({
       action: "snapshot",
@@ -508,6 +587,12 @@ try {
         );
       }
     });
+    const generic = await element("button > span");
+    assert.equal(generic.levels[0].react.currentRecord, "object");
+    assert(generic.levels[1].react.handlers.includes("onClick"));
+    assert.equal(generic.ownership.row, 3);
+    assert.equal(generic.ownership.table, 5);
+    assert(!/privateMarker|12345678901234567/.test(JSON.stringify(generic)));
     const single = await checkTable("tr");
     const binding = single.rows[0].react;
     assert(binding?.current?.hasRecord, JSON.stringify(single));
@@ -576,6 +661,16 @@ try {
     "inner",
   );
   const point = inside.tree.rect;
+  const inner16 = await element("iframe:nth-child(1) >>> #host >>> button");
+  assert.equal(inner16.hit, "hit");
+  assert(inner16.levels.some((l) => l.boundary === "iframe"));
+  assert(inner16.levels.some((l) => l.boundary === "shadow"));
+  assert.equal(
+    (await element({ x: Math.round(point.x + 5), y: Math.round(point.y + 5) }))
+      .levels[0].tag,
+    "button",
+  );
+  await assert.rejects(element("#other >>> body"), /元素/);
   assert.equal(
     (
       await inspectTree({

@@ -1,4 +1,4 @@
-# Codex Web 远程操控 1.0.12
+# Codex Web 远程操控 1.0.13
 
 结构查询示例 `{"action":"snapshot","tab":123,"structure":{"selector":"main","depth":2}}`。使用当前活动标签页的实际编号。省略 selector 默认 body，也可改用 x 和 y 视口 CSS 坐标。每段选择器须唯一匹配，使用 >>> 进入同源 iframe 或开放 Shadow DOM，例如 iframe >>> #host >>> button，返回最多 80 个可见布局节点及 12 层祖先、CSS 路径、XPath 和布局样式。depth 为 0 至 5。truncated 表示结果不完整，可改用子节点路径继续查询。结构查询不返回图片、正文、表单值或操作帧，坐标相对顶层视口，XPath 相对所在文档或根。跨域框架仅返回外壳，封闭影子树不可见。
 
@@ -10,6 +10,30 @@
 4. 输入 @ 并按设备名搜索，选中后发出指令，例如“列出打开的标签页，切到测试页，截图并点击查询”。设备引用包含本次连接编号。重连后需重新选择。
 5. 配对后自动执行所有支持的浏览器操作，包括点击、拖动、输入、按键、导航和关闭标签页。扩展不再逐次询问。连接前请关闭无关和敏感页面。控制窗口显示最近操作。窗口尺寸、滚动位置或页面加载状态变化时需重新截图。超时或断线后先核对结果再重试。
 6. 需要停止时，点开扩展选择“立即断开”，或在网页版设备面板断开。退出浏览器、重载扩展、网络断线或服务重启后，需要重新配对。
+
+## 通用元素只读诊断
+
+先登录并从 [浏览器设备下载 ZIP](/desktop/extension.zip)，升级扩展、重新加载并配对。确认版本后再调用。旧版可能将新指令识别为普通快照。使用本版本的 device-command.mjs，缺少通用诊断结果时命令会报错。
+
+使用 tabs 核对已授权的活动标签页编号和来源。以下示例任选其一，替换实际 tab 和 element.origin。structure 内仅放唯一 CSS 选择器或一组顶层视口 CSS 像素坐标。示例中的 ownership 可省略，默认关闭。
+
+```json
+{"action":"snapshot","tab":123,"element":{"origin":"https://example.org","ownership":true},"structure":{"selector":"main button > svg"}}
+```
+
+```json
+{"action":"snapshot","tab":123,"element":{"origin":"https://example.org"},"structure":{"x":160,"y":250}}
+```
+
+CSS 沿用结构查询的受限语法，包括标签、类、ID、子代、后代、通配符与 :nth-child(n)。用 >>> 进入同源 iframe 和开放 Shadow DOM，例如 iframe >>> #host >>> button。选择器中不要填写个人标识。坐标查询命中最上层节点，检查被遮挡的目标应使用 CSS。多匹配、来源不符或目标无可见布局时报错。
+
+- structure.levels[0] 是目标，其后是向上的容器或宿主，最多 24 层。truncated 表示父链未完整返回。每层提供固定类别 tag、role、位置型 selector 和相对所在根的 xpath，不返回原始类名、ID、URL、正文、表单内容或行键。自定义标签归为 other。没有可核实的结果时标为 unknown。
+- rect 使用顶层视口坐标。hit 仅检查指定点或包围框中心。hit 表示目标或后代被命中，blocked 表示其他元素挡住或发生裁切，ignored 表示指针穿透，outside 表示点在视口外。旋转、复杂变换、原生弹出控件和动态布局可能影响定位。不会滚动、点击、输入或执行监听器。
+- visible 表示布局可见，disabled 检查原生禁用、inert 和 aria-disabled。controlLevel 为最近的可操作候选层，结合原生控件、角色、焦点与点击监听器判断。它不保证点击有效。scrollLevels 列出当前有可滚动溢出的层，各层的 scrollX 和 scrollY 区分方向。
+- nativeEvents 列出该层直接注册的常用点击、键鼠、指针、触摸、输入、滚动和拖放事件。react.handlers 列出固定白名单内的宿主函数名，包含捕获阶段。委托到文档或框架内部的事件不能完全还原。空数组只表示未观察到白名单内的监听器。
+- react.hostRecord、currentRecord、alternateRecord 仅给出 record 的类型、missing 或 unknown。componentLevel 为向上查找的 React 层数，最多 20 层。只看自有数据属性，不调用访问器。React 私有结构随版本变化，其他框架仍可用 DOM 和原生事件检查。
+- ownership 开启后，row 和 table 分别是最近的 tr、ARIA row 或带 data-row-key 的容器，以及 table、ARIA grid、treegrid 或 table 的层号。keyKind 只表示键类别。无表格的按钮、列表、链接、弹窗和普通容器也可单独检查。
+- 不支持跨域框架内部、封闭影子树内部、浏览器原生界面或画布像素内的虚拟控件。不接受自定义字段和脚本。通用查询不返回截图或操作帧。原有普通结构、表格及网络诊断命令保持独立。
 
 ## 表格结构只读诊断
 
@@ -109,7 +133,7 @@ start、read 和 stop 的命令格式不变。每条 rows 记录新增固定的 
 进入 desktop 后安装依赖。在有显示环境的 Linux 上设置 CHROMIUM_PATH 为支持加载未打包扩展的 Chromium 路径，运行 node device-test.mjs。打包可在 extension 目录运行以下命令。
 
 ```sh
-zip -X ../Codex-Web-Remote-1.0.12.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
+zip -X ../Codex-Web-Remote-1.0.13.zip manifest.json worker.js actions.mjs control.html control.js icon*.png ICON-LICENSE.txt
 ```
 
 扩展为独立开发的非官方项目。Codex 图标来自 [LobeHub Icons](https://unpkg.com/@lobehub/icons-static-png@latest/light/codex-color.png)，许可见 extension/ICON-LICENSE.txt。
