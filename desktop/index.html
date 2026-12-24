@@ -589,10 +589,15 @@
       <p>切换会影响这台服务器上共用登录的 Codex。已有对话和文件仍会保留。</p>
       <div id="accountStatus" role="status"></div>
       <div id="deviceSteps" hidden>
-        请用目标账号打开<a target="_blank" rel="noopener noreferrer" id="deviceLink">OpenAI 授权页 ↗</a>，输入下方一次性验证码。请勿分享验证码。
+        请用目标账号打开<a target="_blank" rel="noopener noreferrer" id="deviceLink">OpenAI 授权页 ↗</a><span id="deviceHint">，输入下方一次性验证码。请勿分享验证码。</span>
+        <div id="addSteps" hidden>
+          授权后如果浏览器提示无法连接 127.0.0.1，请复制该页地址栏的完整链接，粘贴到下方。链接仅供本次登录，请勿分享。
+          <input type="password" autocomplete="off" id="accountCallback" placeholder="粘贴授权回调链接" aria-label="授权回调链接">
+          <button id="finishAccount">完成添加</button>
+        </div>
         <code id="deviceCode"></code>
       </div>
-      <button id="deviceLogin">登录其他账号</button>
+      <button id="deviceLogin">添加账号</button>
       <button id="accountRefresh">刷新</button>
     </dialog>
     <dialog id="finder" aria-label="搜索对话">

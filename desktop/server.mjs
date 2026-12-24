@@ -223,6 +223,8 @@ async function api(body) {
     [
       "accounts",
       "deviceLogin",
+      "addAccount",
+      "finishAccount",
       "cancelLogin",
       "loginStatus",
       "switchAccount",

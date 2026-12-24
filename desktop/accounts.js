@@ -5,7 +5,8 @@
     start = $("#deviceLogin"),
     refresh = $("#accountRefresh"),
     close = $("#accountClose");
-  let pending,
+  let hasAccount = false,
+    pending,
     timer,
     working = false;
   function reset() {
@@ -14,18 +15,21 @@
     $("#deviceSteps").hidden = true;
     $("#deviceCode").textContent = "";
     $("#deviceLink").removeAttribute("href");
-    start.textContent = "登录其他账号";
+    $("#accountCallback").value = "";
+    $("#addSteps").hidden = true;
+    start.textContent = "添加账号";
   }
   function render({ choices, waiting }) {
+    hasAccount = choices.some((c) => c.active);
     list.replaceChildren();
+    if (!pending)
+      start.textContent = choices.length ? "添加账号" : "登录 Codex";
     for (const c of choices) {
       if (c.active) list.append(el("div", "当前账号 · " + c.label));
       else
         list.append(
           btn("切换到 " + c.label, () =>
             run(async () => {
-              if (!confirm("将服务器上的 Codex 切换到 " + c.label + "？"))
-                return;
               render(
                 await api("switchAccount", {
                   sessionId: c.sessionId,
@@ -74,6 +78,7 @@
         const { state } = await api("loginStatus", { loginId });
         if (pending !== loginId) return;
         if (state === "waiting") return check();
+        const adding = !$("#addSteps").hidden;
         reset();
         if (
           state === "done" &&
@@ -84,7 +89,9 @@
         }
         status.textContent =
           state === "done"
-            ? "登录成功，已刷新当前账号"
+            ? adding
+              ? "授权完成，请在列表中选择账号"
+              : "登录成功，已刷新当前账号"
             : "登录未完成，请重新授权。";
         await load();
         refreshProfile();
@@ -108,14 +115,27 @@
         await load();
         return;
       }
-      const d = await api("deviceLogin");
+      const d = await api(hasAccount ? "addAccount" : "deviceLogin");
       pending = d.loginId;
       $("#deviceLink").href = d.url;
-      $("#deviceCode").textContent = d.code;
+      $("#deviceCode").textContent = d.code || "";
+      $("#deviceHint").hidden = !!d.adding;
+      $("#deviceCode").hidden = !!d.adding;
+      $("#addSteps").hidden = !d.adding;
       $("#deviceSteps").hidden = false;
       start.textContent = "取消登录";
-      status.textContent = "等待授权，完成后会自动切换。";
+      status.textContent = d.adding
+        ? "添加后可点击账号切换，当前账号将保留。"
+        : "等待授权，完成后会自动切换。";
       check();
+    });
+  $("#finishAccount").onclick = () =>
+    run(async () => {
+      const callback = $("#accountCallback").value.trim();
+      $("#accountCallback").value = "";
+      const loginId = pending;
+      await api("finishAccount", { loginId, callback });
+      if (loginId === pending) status.textContent = "正在确认授权…";
     });
   refresh.onclick = () => run(load);
   close.onclick = () =>
